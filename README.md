@@ -8,13 +8,14 @@ has its own client module, but the public download function and the final output
 schema stay as standardized as possible across different kinds of remotely
 sensed data.
 
-CHIRPS rainfall and Sentinel-2 NDVI are the first two clients. The package is
+CHIRPS rainfall, Sentinel-2 NDVI, and MODIS NDVI are the first clients. The package is
 meant to accommodate more sources over time and will grow on a need basis.
 
 ## Sources
 
 - CHIRPS rainfall
 - Sentinel-2 NDVI through Sentinel Hub
+- MODIS NDVI through NASA Earthdata
 
 ## Folders
 

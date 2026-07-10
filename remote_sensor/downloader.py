@@ -172,10 +172,12 @@ def download(
 def get_client(source: str) -> RemoteSensorClient:
     # Register new data sources here.
     from remote_sensor.clients.chirps import ChirpsClient
+    from remote_sensor.clients.modis_ndvi import ModisNdviClient
     from remote_sensor.clients.sentinel2_ndvi import Sentinel2NdviClient
 
     clients: dict[str, type[RemoteSensorClient]] = {
         "chirps": ChirpsClient,
+        "modis_ndvi": ModisNdviClient,
         "sentinel2_ndvi": Sentinel2NdviClient,
     }
 
