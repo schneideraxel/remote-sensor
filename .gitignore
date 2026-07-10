@@ -1,0 +1,12 @@
+*.pyc
+*.pyo
+__pycache__/
+.venv/
+.env
+.DS_Store
+*.egg-info/
+
+aoi/*
+!aoi/.gitkeep
+
+output/

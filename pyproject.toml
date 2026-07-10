@@ -1,0 +1,18 @@
+[project]
+name = "remote-sensor"
+version = "0.1.0"
+requires-python = ">= 3.14.4"
+dependencies = [
+    "numpy",
+    "rasterio",
+    "requests",
+    "shapely",
+]
+
+[project.optional-dependencies]
+gis = [
+    "geopandas",
+]
+
+[tool.setuptools.packages.find]
+include = ["remote_sensor*"]
