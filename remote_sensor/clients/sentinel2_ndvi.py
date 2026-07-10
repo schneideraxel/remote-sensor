@@ -1,0 +1,508 @@
+### Sentinel-2 NDVI client using Sentinel Hub Process API rasters
+### AS 🐚🫧🪼🪸
+### 05.04.2026 (Last update)
+
+import math
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import requests
+import rasterio
+from rasterio.mask import mask
+from shapely import wkt
+from shapely.geometry import box, mapping
+from shapely.ops import unary_union
+from shapely.validation import make_valid
+
+from remote_sensor.aoi import AoiFeature, load_aoi_features, resolve_aoi_path
+from remote_sensor.downloader import (
+    DownloadRequest,
+    RemoteSensorClient,
+    iter_periods,
+    period_label_for_frequency,
+    standard_output_row,
+    write_standard_output_csv,
+)
+
+
+# --- Sentinel Hub endpoints and request settings ---
+
+TOKEN_URL = (
+    "https://identity.dataspace.copernicus.eu/"
+    "auth/realms/CDSE/protocol/openid-connect/token"
+)
+PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process"
+REQUEST_TIMEOUT_SECONDS = 300
+MAX_RETRIES = 6
+INITIAL_BACKOFF_SECONDS = 2
+BEST_RESOLUTION_METERS = 10
+LOW_RESOLUTION_METERS = 60
+MAX_PROCESS_OUTPUT_PIXELS = 2500
+
+NDVI_EVALSCRIPT = """
+//VERSION=3
+function setup() {
+  return {
+    input: ["B04", "B08", "SCL", "dataMask"],
+    output: { bands: 1, sampleType: "FLOAT32" }
+  };
+}
+
+function isValidScl(scl) {
+  return scl === 4 || scl === 5 || scl === 6 || scl === 7;
+}
+
+function evaluatePixel(s) {
+  if (s.dataMask === 0 || !isValidScl(s.SCL)) {
+    return [NaN];
+  }
+
+  let denominator = s.B08 + s.B04;
+  if (denominator === 0) {
+    return [NaN];
+  }
+
+  return [(s.B08 - s.B04) / denominator];
+}
+"""
+
+
+# --- Tile model ---
+
+@dataclass(frozen=True)
+class RasterTile:
+    # Process API rasters are tiled to stay inside Sentinel Hub size limits.
+    row: int
+    column: int
+    total_rows: int
+    total_columns: int
+    bounds: tuple[float, float, float, float]
+
+    @property
+    def id(self) -> str:
+        return f"r{self.row:02d}_c{self.column:02d}"
+
+    @property
+    def geometry(self):
+        return box(*self.bounds)
+
+
+class Sentinel2NdviClient(RemoteSensorClient):
+    # --- Client metadata and main workflow ---
+
+    source_id = "sentinel2_ndvi"
+    variable = "ndvi"
+    unit = "index"
+    filename_variable = "ndvi"
+    filename_source = "sentinel2"
+    supported_frequencies = {"daily", "weekly", "monthly", "yearly"}
+    supported_resolutions = {"best": "10m", "low": "60m"}
+
+    def download(
+        self,
+        request: DownloadRequest,
+        aoi_dir: Path,
+        output_dir: Path,
+    ) -> list[Path]:
+        self.validate_common_request(request)
+        self.load_env_file()
+
+        aoi_path = resolve_aoi_path(aoi_dir, request.aoi_filename)
+        aoi_features = load_aoi_features(
+            aoi_path,
+            request.unit_id,
+            aoi_layer=request.aoi_layer,
+        )
+        print(f"AOI units: {len(aoi_features)}")
+
+        self.print_credentials_status()
+        print("Sentinel Hub authentication: starting")
+        token = self.get_token()
+        print("Sentinel Hub authentication: ok")
+        output_path = self.build_output_path(request, output_dir)
+        all_rows = []
+        periods = iter_periods(request.years, request.frequency)
+        tiles = self.raster_tiles(aoi_features, request.resolution)
+        print(f"Sentinel Hub raster tiles: {len(tiles)}")
+        for index, (period_start, period_end) in enumerate(periods, start=1):
+            tile_rasters, cached_count, requested_count = self.cached_or_request_rasters(
+                request,
+                output_dir,
+                token,
+                tiles,
+                period_start,
+                period_end,
+            )
+            rows = self.rows_from_rasters(
+                request,
+                aoi_features,
+                period_start,
+                tile_rasters,
+            )
+            all_rows.extend(rows)
+            period_label = period_label_for_frequency(request.frequency, period_start)
+            print(
+                f"[{index}/{len(periods)}] {period_label}: ok "
+                f"(cached={cached_count}, requested={requested_count})"
+            )
+
+        write_standard_output_csv(output_path, all_rows)
+        print(f"Done. Wrote {len(all_rows)} row(s): {output_path}")
+        return [output_path]
+
+    # --- Credentials and authentication ---
+
+    def load_env_file(self) -> None:
+        # Lightweight .env reader so users do not need an extra dependency.
+        env_path = Path(__file__).resolve().parents[2] / ".env"
+        if not env_path.exists():
+            return
+
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+    def print_credentials_status(self) -> None:
+        has_client_id = bool(os.environ.get("SH_CLIENT_ID"))
+        has_client_secret = bool(os.environ.get("SH_CLIENT_SECRET"))
+        if has_client_id and has_client_secret:
+            print("Sentinel Hub credentials: found")
+        else:
+            print("Sentinel Hub credentials: missing")
+
+    def get_token(self) -> str:
+        client_id = os.environ.get("SH_CLIENT_ID")
+        client_secret = os.environ.get("SH_CLIENT_SECRET")
+        if not client_id or not client_secret:
+            raise EnvironmentError(
+                "Sentinel Hub credentials are missing. Set SH_CLIENT_ID and "
+                "SH_CLIENT_SECRET in your environment or in a local .env file."
+            )
+
+        response = requests.post(
+            TOKEN_URL,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            data={
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        return response.json()["access_token"]
+
+    # --- Raster download and cache handling ---
+
+    def cached_or_request_rasters(
+        self,
+        request: DownloadRequest,
+        output_dir: Path,
+        token: str,
+        tiles: list[RasterTile],
+        period_start: str,
+        period_end: str,
+    ) -> tuple[list[tuple[RasterTile, Path]], int, int]:
+        # Each period may use several cached rasters, one per spatial tile.
+        tile_rasters = []
+        cached_count = 0
+        requested_count = 0
+        for tile in tiles:
+            cache_path = self.build_cache_path(
+                output_dir,
+                self.raster_cache_filename(
+                    request,
+                    period_start,
+                    period_end,
+                    tile,
+                ),
+            )
+            if request.cache and cache_path.exists():
+                cached_count += 1
+            else:
+                self.request_raster(
+                    token,
+                    request,
+                    tile,
+                    period_start,
+                    period_end,
+                    cache_path,
+                )
+                requested_count += 1
+            tile_rasters.append((tile, cache_path))
+
+        return tile_rasters, cached_count, requested_count
+
+    def request_raster(
+        self,
+        token: str,
+        request: DownloadRequest,
+        tile: RasterTile,
+        period_start: str,
+        period_end: str,
+        cache_path: Path,
+    ) -> None:
+        payload = self.process_payload(request, tile, period_start, period_end)
+        current_token = token
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                response = requests.post(
+                    PROCESS_URL,
+                    headers={
+                        "Authorization": f"Bearer {current_token}",
+                        "Content-Type": "application/json",
+                        "Accept": "image/tiff",
+                    },
+                    json=payload,
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
+
+                if response.status_code == 200:
+                    cache_path.write_bytes(response.content)
+                    return
+            except requests.RequestException as error:
+                if attempt == MAX_RETRIES:
+                    raise RuntimeError(
+                        "Sentinel Hub raster download failed after retries: "
+                        f"{error}"
+                    ) from error
+                time.sleep(INITIAL_BACKOFF_SECONDS**attempt)
+                continue
+
+            if response.status_code == 401:
+                current_token = self.get_token()
+                continue
+
+            if response.status_code == 429:
+                time.sleep(INITIAL_BACKOFF_SECONDS**attempt)
+                continue
+
+            raise RuntimeError(self.error_message(response))
+
+        raise RuntimeError("Sentinel Hub raster request failed after retries.")
+
+    def error_message(self, response: requests.Response) -> str:
+        body = response.text.strip()
+        if len(body) > 1000:
+            body = body[:1000] + "..."
+        if not body:
+            body = "<empty response body>"
+        return (
+            f"Sentinel Hub raster request failed with HTTP "
+            f"{response.status_code}: {body}"
+        )
+
+    # --- Sentinel Hub Process API payload ---
+
+    def process_payload(
+        self,
+        request: DownloadRequest,
+        tile: RasterTile,
+        period_start: str,
+        period_end: str,
+    ) -> dict[str, Any]:
+        # The evalscript returns a single-band NDVI GeoTIFF with invalid pixels as NaN.
+        width, height = self.output_size(tile.bounds, request.resolution)
+        return {
+            "input": {
+                "bounds": {
+                    "geometry": mapping(tile.geometry),
+                    "properties": {
+                        "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84"
+                    },
+                },
+                "data": [
+                    {
+                        "type": "sentinel-2-l2a",
+                        "dataFilter": {
+                            "timeRange": {
+                                "from": f"{period_start}T00:00:00Z",
+                                "to": f"{period_end}T23:59:59Z",
+                            },
+                            "mosaickingOrder": "leastCC",
+                        },
+                    }
+                ],
+            },
+            "output": {
+                "width": width,
+                "height": height,
+                "responses": [
+                    {
+                        "identifier": "default",
+                        "format": {"type": "image/tiff"},
+                    }
+                ],
+            },
+            "evalscript": NDVI_EVALSCRIPT,
+        }
+
+    # --- CSV row extraction ---
+
+    def rows_from_rasters(
+        self,
+        request: DownloadRequest,
+        aoi_features: list[AoiFeature],
+        period_start: str,
+        tile_rasters: list[tuple[RasterTile, Path]],
+    ) -> list[dict[str, Any]]:
+        rows = []
+        for feature in aoi_features:
+            value = self.median_value(tile_rasters, feature.geometry_wkt)
+            rows.append(
+                standard_output_row(
+                    request,
+                    unit_id=feature.unit_id,
+                    period_start=period_start,
+                    variable=self.variable,
+                    unit=self.unit,
+                    resolution=self.source_resolution(request),
+                    source_item_id=None,
+                    value=value,
+                )
+            )
+        return rows
+
+    # --- Polygon-to-raster extraction ---
+
+    def median_value(
+        self,
+        tile_rasters: list[tuple[RasterTile, Path]],
+        geometry_wkt: str,
+    ) -> float | None:
+        # Polygons crossing tile boundaries combine valid pixels before the median.
+        geometry = make_valid(wkt.loads(geometry_wkt))
+        if geometry.is_empty:
+            return None
+
+        feature_values = []
+        for tile, raster_path in tile_rasters:
+            if not geometry.intersects(tile.geometry):
+                continue
+            with rasterio.open(raster_path) as dataset:
+                try:
+                    values, _ = mask(
+                        dataset,
+                        [mapping(geometry)],
+                        crop=True,
+                        filled=False,
+                    )
+                except ValueError:
+                    continue
+
+            data = np.ma.asarray(values[0])
+            tile_values = data.compressed()
+            tile_values = tile_values[np.isfinite(tile_values)]
+            if tile_values.size:
+                feature_values.append(tile_values)
+
+        if not feature_values:
+            return None
+        valid_values = np.concatenate(feature_values)
+        valid_values = valid_values[np.isfinite(valid_values)]
+        if valid_values.size == 0:
+            return None
+        return float(np.median(valid_values))
+
+    # --- Spatial tiling ---
+
+    def raster_tiles(
+        self,
+        aoi_features: list[AoiFeature],
+        resolution: str,
+    ) -> list[RasterTile]:
+        # Split the full AOI extent only as much as needed for the chosen resolution.
+        geometry = self.union_geometry(aoi_features)
+        full_width, full_height = self.output_size(geometry.bounds, resolution)
+        total_columns = max(1, math.ceil(full_width / MAX_PROCESS_OUTPUT_PIXELS))
+        total_rows = max(1, math.ceil(full_height / MAX_PROCESS_OUTPUT_PIXELS))
+
+        min_lon, min_lat, max_lon, max_lat = geometry.bounds
+        lon_step = (max_lon - min_lon) / total_columns
+        lat_step = (max_lat - min_lat) / total_rows
+        tiles = []
+        for row in range(total_rows):
+            tile_max_lat = max_lat - row * lat_step
+            tile_min_lat = max_lat - (row + 1) * lat_step
+            for column in range(total_columns):
+                tile_min_lon = min_lon + column * lon_step
+                tile_max_lon = min_lon + (column + 1) * lon_step
+                tile = RasterTile(
+                    row=row + 1,
+                    column=column + 1,
+                    total_rows=total_rows,
+                    total_columns=total_columns,
+                    bounds=(tile_min_lon, tile_min_lat, tile_max_lon, tile_max_lat),
+                )
+                if geometry.intersects(tile.geometry):
+                    tiles.append(tile)
+
+        return tiles
+
+    def union_geometry(self, aoi_features: list[AoiFeature]):
+        geometries = [
+            make_valid(wkt.loads(feature.geometry_wkt))
+            for feature in aoi_features
+        ]
+        geometry = make_valid(unary_union(geometries))
+        if geometry.is_empty:
+            raise ValueError("AOI geometries are empty after validation.")
+        return geometry
+
+    # --- Resolution and filename helpers ---
+
+    def output_size(
+        self,
+        bounds: tuple[float, float, float, float],
+        resolution: str,
+    ) -> tuple[int, int]:
+        min_lon, min_lat, max_lon, max_lat = bounds
+        resolution_meters = self.resolution_meters(resolution)
+        center_latitude = (min_lat + max_lat) / 2
+        meters_per_degree_latitude = 111_320
+        meters_per_degree_longitude = max(
+            1,
+            meters_per_degree_latitude * math.cos(math.radians(center_latitude)),
+        )
+        width = max(
+            1,
+            math.ceil(
+                (max_lon - min_lon)
+                * meters_per_degree_longitude
+                / resolution_meters
+            ),
+        )
+        height = max(
+            1,
+            math.ceil(
+                (max_lat - min_lat)
+                * meters_per_degree_latitude
+                / resolution_meters
+            ),
+        )
+        return width, height
+
+    def resolution_meters(self, resolution: str) -> int:
+        if resolution == "low":
+            return LOW_RESOLUTION_METERS
+        return BEST_RESOLUTION_METERS
+
+    def raster_cache_filename(
+        self,
+        request: DownloadRequest,
+        period_start: str,
+        period_end: str,
+        tile: RasterTile,
+    ) -> str:
+        return (
+            f"ndvi_sentinel2_{request.frequency}_{request.resolution}_"
+            f"{period_start.replace('-', '')}_{period_end.replace('-', '')}_"
+            f"{tile.id}.tif"
+        )
