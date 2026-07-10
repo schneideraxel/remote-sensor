@@ -114,9 +114,12 @@ class ModisNdviClient(RemoteSensorClient):
 
     def earthdata_session(self) -> requests.Session:
         session = requests.Session()
+        token = os.environ.get("EARTHDATA_TOKEN")
         username = os.environ.get("EARTHDATA_USERNAME")
         password = os.environ.get("EARTHDATA_PASSWORD")
-        if username and password:
+        if token:
+            session.headers.update({"Authorization": f"Bearer {token}"})
+        elif username and password:
             session.auth = (username, password)
         return session
 
@@ -200,8 +203,7 @@ class ModisNdviClient(RemoteSensorClient):
         if "html" in content_type or response.content.lstrip().startswith(b"<!"):
             raise RuntimeError(
                 "MODIS download returned an HTML page instead of an HDF file. "
-                "Set EARTHDATA_USERNAME and EARTHDATA_PASSWORD in .env or in "
-                "your shell environment."
+                "Set EARTHDATA_TOKEN in .env or in your shell environment."
             )
         cache_path.write_bytes(response.content)
         if cache_path.stat().st_size == 0:

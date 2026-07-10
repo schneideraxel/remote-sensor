@@ -43,6 +43,8 @@ download(
 Some clients may require credentials or API settings. Keep local secrets in a
 `.env` file or in your shell environment, not in the repository.
 
+For Earthdata-based clients, use an Earthdata user token when possible.
+
 See `.env.example` for the variables currently used by the available clients.
 
 ## License
