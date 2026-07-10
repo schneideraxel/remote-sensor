@@ -1,11 +1,12 @@
 # remote-sensor
 
-Python tools for downloading remotely sensed data for AOI polygons and writing
-standardized CSV outputs.
+`remote-sensor` is a small Python project for downloading remotely sensed data
+for a set of AOI polygons and returning the results in a consistent CSV format.
 
-The program is built as a modular downloader. Each data source has its own
-client, while the public interface and final CSV structure stay as standardized
-as possible across different types of remotely sensed data.
+The goal is to make different data sources easier to use together. Each source
+has its own client module, but the public download function and the final output
+schema stay as standardized as possible across different kinds of remotely
+sensed data.
 
 CHIRPS rainfall and Sentinel-2 NDVI are the first two clients. The package is
 meant to accommodate more sources over time and will grow on a need basis.
@@ -20,7 +21,8 @@ meant to accommodate more sources over time and will grow on a need basis.
 - `aoi/`: local AOI files, not tracked by Git
 - `output/`: downloaded data, cache files, and CSV outputs, not tracked by Git
 - `scripts/`: project-specific run scripts
-- `remote_sensor/`: package code
+- `remote_sensor/`: shared package code
+- `remote_sensor/clients/`: one module per data source
 
 ## Example
 
@@ -37,12 +39,10 @@ download(
 )
 ```
 
-Sentinel Hub credentials should be set in a local `.env` file or in the shell:
+Some clients may require credentials or API settings. Keep local secrets in a
+`.env` file or in your shell environment, not in the repository.
 
-```text
-SH_CLIENT_ID=
-SH_CLIENT_SECRET=
-```
+See `.env.example` for the variables currently used by the available clients.
 
 ## License
 
