@@ -6,6 +6,7 @@ from remote_sensor import download
 
 
 def main() -> None:
+    
 #    download(
 #        source="chirps",
 #        aoi_filename="pasturelands.geojson",
@@ -15,14 +16,25 @@ def main() -> None:
 #        resolution="best",
 #        cache=True,
 #    )
+
+#    download(
+#        source="sentinel2_ndvi",
+#        aoi_filename="pasturelands.geojson",
+#        unit_id="villid",
+#        years='2005:2025',
+#        frequency="monthly",
+#        resolution="best",
+#        cache=True,
+#    )
+
     download(
-        source="sentinel2_ndvi",
-        aoi_filename="pasturelands.geojson",
-        unit_id="villid",
-        years='2005:2025',
-        frequency="monthly",
-        resolution="best",
-        cache=True,
+    source="modis_ndvi",
+    aoi_filename="pasturelands.geojson",
+    unit_id="villid",
+    years="2005:2024",
+    frequency="monthly",
+    resolution="best",
+    cache=True,
     )
 
 
