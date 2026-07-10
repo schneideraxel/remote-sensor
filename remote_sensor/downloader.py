@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 
+# --- Project paths and output schema ---
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 AOI_DIR = PROJECT_ROOT / "aoi"
 OUTPUT_DIR = PROJECT_ROOT / "output"
@@ -29,6 +31,9 @@ STANDARD_OUTPUT_COLUMNS = [
 ]
 
 
+# --- Request model and client base class ---
+
+# One request object is passed from the public function into each source client.
 @dataclass(frozen=True)
 class DownloadRequest:
     source: str
@@ -52,6 +57,7 @@ class RemoteSensorClient(ABC):
     supported_frequencies: set[str]
     supported_resolutions: dict[str, str]
 
+    # Source clients share validation, cache paths, and output filenames here.
     def validate_common_request(self, request: DownloadRequest) -> None:
         if request.frequency not in self.supported_frequencies:
             supported = ", ".join(sorted(self.supported_frequencies))
@@ -126,6 +132,8 @@ class RemoteSensorClient(ABC):
         raise NotImplementedError
 
 
+# --- Public download entry point ---
+
 def download(
     source: str,
     aoi_filename: str,
@@ -138,6 +146,7 @@ def download(
     cache: bool = True,
     **source_options: Any,
 ) -> list[Path]:
+    # Public entry point used by main.py and custom scripts.
     years = parse_years(years)
     print(f"Downloading {source}: {frequency}, years={years}, aoi={aoi_filename}")
 
@@ -158,7 +167,10 @@ def download(
     return client.download(request, aoi_dir=AOI_DIR, output_dir=OUTPUT_DIR)
 
 
+# --- Source registry ---
+
 def get_client(source: str) -> RemoteSensorClient:
+    # Register new data sources here.
     from remote_sensor.clients.chirps import ChirpsClient
     from remote_sensor.clients.sentinel2_ndvi import Sentinel2NdviClient
 
@@ -177,6 +189,8 @@ def get_client(source: str) -> RemoteSensorClient:
 
     return client_type()
 
+
+# --- Year and period helpers ---
 
 def parse_iso_date(date_value: str) -> date:
     return date.fromisoformat(date_value)
@@ -214,6 +228,7 @@ def years_label(years: tuple[int, ...]) -> str:
 
 
 def iter_periods(years: tuple[int, ...], frequency: str) -> list[tuple[str, str]]:
+    # All clients iterate over the same standardized time periods.
     start = parse_iso_date(year_start(years[0]))
     end = parse_iso_date(year_end(years[-1]))
 
@@ -334,6 +349,8 @@ def period_label_for_frequency(frequency: str, period_start: str) -> str:
         return parsed_start.strftime("%Y")
     return period_start
 
+
+# --- Standard CSV row writer ---
 
 def standard_output_row(
     request: DownloadRequest,
