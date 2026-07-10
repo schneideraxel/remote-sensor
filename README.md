@@ -3,6 +3,13 @@
 Python tools for downloading remotely sensed data for AOI polygons and writing
 standardized CSV outputs.
 
+The program is built as a modular downloader. Each data source has its own
+client, while the public interface and final CSV structure stay as standardized
+as possible across different types of remotely sensed data.
+
+CHIRPS rainfall and Sentinel-2 NDVI are the first two clients. The package is
+meant to accommodate more sources over time and will grow on a need basis.
+
 ## Sources
 
 - CHIRPS rainfall
