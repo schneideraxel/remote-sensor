@@ -3,6 +3,7 @@
 ### 05.04.2026 (Last update)
 
 import os
+import subprocess
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,8 @@ MODIS_PERIOD_LOOKBACK_DAYS = 16
 MODIS_NDVI_SCALE_FACTOR = 0.0001
 MODIS_NDVI_VALID_MIN = -2000
 MODIS_NDVI_VALID_MAX = 10000
+MODIS_GRID_NAME = "MODIS_Grid_16DAY_250m_500m_VI"
+MODIS_NDVI_SUBDATASET = "250m 16 days NDVI"
 
 
 class ModisNdviClient(RemoteSensorClient):
@@ -250,7 +253,7 @@ class ModisNdviClient(RemoteSensorClient):
 
         values = []
         for granule_path in granule_paths:
-            with rasterio.open(self.ndvi_subdataset(granule_path)) as dataset:
+            with rasterio.open(self.readable_ndvi_raster(granule_path)) as dataset:
                 try:
                     source_geometry = transform_geom(
                         "EPSG:4326",
@@ -286,17 +289,51 @@ class ModisNdviClient(RemoteSensorClient):
 
     # --- Granule metadata helpers ---
 
-    def ndvi_subdataset(self, granule_path: Path) -> str:
-        with rasterio.open(granule_path) as dataset:
-            if not dataset.subdatasets:
-                return str(granule_path)
-            for subdataset in dataset.subdatasets:
-                if "250m 16 days NDVI" in subdataset or subdataset.endswith(":NDVI"):
-                    return subdataset
-            for subdataset in dataset.subdatasets:
-                if "NDVI" in subdataset.upper():
-                    return subdataset
-        raise RuntimeError(f"Could not find MODIS NDVI subdataset in {granule_path}")
+    def readable_ndvi_raster(self, granule_path: Path) -> Path:
+        tiff_path = granule_path.with_suffix(".ndvi.tif")
+        if tiff_path.exists():
+            return tiff_path
+
+        gdal_translate = self.hdf4_gdal_translate()
+        if gdal_translate is None:
+            raise RuntimeError(
+                "MODIS HDF4 support is missing. Install the local HDF4 GDAL tool "
+                "environment with: micromamba create -y -p .micromamba/hdf4 "
+                "-c conda-forge gdal libgdal-hdf4"
+            )
+
+        subdataset = self.ndvi_subdataset_name(granule_path)
+        try:
+            subprocess.run(
+                [
+                    str(gdal_translate),
+                    "-of",
+                    "GTiff",
+                    subdataset,
+                    str(tiff_path),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                f"Could not convert MODIS HDF4 NDVI subdataset: {granule_path}\n"
+                f"{error.stderr or error.stdout}"
+            ) from error
+        return tiff_path
+
+    def hdf4_gdal_translate(self) -> Path | None:
+        project_tool = Path(__file__).resolve().parents[2] / ".micromamba" / "hdf4" / "bin" / "gdal_translate"
+        if project_tool.exists():
+            return project_tool
+        return None
+
+    def ndvi_subdataset_name(self, granule_path: Path) -> str:
+        return (
+            f'HDF4_EOS:EOS_GRID:"{granule_path}":{MODIS_GRID_NAME}:'
+            f'"{MODIS_NDVI_SUBDATASET}"'
+        )
 
     def download_url(self, granule: dict[str, Any]) -> str:
         for related_url in granule.get("umm", {}).get("RelatedUrls", []):
