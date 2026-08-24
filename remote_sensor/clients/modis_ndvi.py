@@ -79,7 +79,7 @@ class ModisNdviClient(RemoteSensorClient):
         for index, (period_start, period_end) in enumerate(periods, start=1):
             granules = self.search_granules(session, aoi_features, period_start, period_end)
             granules = self.overlapping_granules(granules, period_start, period_end)
-            granule_paths = self.cached_or_download_granules(
+            granule_paths, cached_count, requested_count = self.cached_or_download_granules(
                 request,
                 output_dir,
                 session,
@@ -94,7 +94,11 @@ class ModisNdviClient(RemoteSensorClient):
             )
             all_rows.extend(rows)
             period_label = period_label_for_frequency(request.frequency, period_start)
-            print(f"[{index}/{len(periods)}] {period_label}: {len(granules)} granule(s)")
+            print(
+                f"[{index}/{len(periods)}] {period_label}: "
+                f"{len(granules)} granule(s) "
+                f"(cached={cached_count}, requested={requested_count})"
+            )
 
         write_standard_output_csv(output_path, all_rows)
         print(f"Done. Wrote {len(all_rows)} row(s): {output_path}")
@@ -180,15 +184,20 @@ class ModisNdviClient(RemoteSensorClient):
         output_dir: Path,
         session: requests.Session,
         granules: list[dict[str, Any]],
-    ) -> list[Path]:
+    ) -> tuple[list[Path], int, int]:
         paths = []
+        cached_count = 0
+        requested_count = 0
         for granule in granules:
             url = self.download_url(granule)
             cache_path = self.build_cache_path(output_dir, self.cache_filename(granule))
-            if not request.cache or not cache_path.exists():
+            if request.cache and cache_path.exists():
+                cached_count += 1
+            else:
                 self.download_granule(session, url, cache_path)
+                requested_count += 1
             paths.append(cache_path)
-        return paths
+        return paths, cached_count, requested_count
 
     def download_granule(
         self,
@@ -265,6 +274,7 @@ class ModisNdviClient(RemoteSensorClient):
                         [source_geometry],
                         crop=True,
                         filled=False,
+                        all_touched=True,
                     )
                 except ValueError:
                     continue
