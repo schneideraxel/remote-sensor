@@ -174,12 +174,14 @@ def get_client(source: str) -> RemoteSensorClient:
     from remote_sensor.clients.chirps import ChirpsClient
     from remote_sensor.clients.landsat_ndvi import LandsatNdviClient
     from remote_sensor.clients.modis_ndvi import ModisNdviClient
+    from remote_sensor.clients.sentinel2_aws_ndvi import Sentinel2AwsNdviClient
     from remote_sensor.clients.sentinel2_ndvi import Sentinel2NdviClient
 
     clients: dict[str, type[RemoteSensorClient]] = {
         "chirps": ChirpsClient,
         "landsat_ndvi": LandsatNdviClient,
         "modis_ndvi": ModisNdviClient,
+        "sentinel2_aws_ndvi": Sentinel2AwsNdviClient,
         "sentinel2_ndvi": Sentinel2NdviClient,
     }
 
