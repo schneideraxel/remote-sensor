@@ -6,6 +6,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
+from hashlib import sha1
 from pathlib import Path
 from typing import Any
 
@@ -47,8 +48,11 @@ NDVI_EVALSCRIPT = """
 //VERSION=3
 function setup() {
   return {
-    input: ["B04", "B08", "SCL", "dataMask"],
-    output: { bands: 1, sampleType: "FLOAT32" }
+    input: [{
+      bands: ["B04", "B08", "SCL", "dataMask"]
+    }],
+    output: { bands: 1, sampleType: "FLOAT32" },
+    mosaicking: "ORBIT"
   };
 }
 
@@ -56,17 +60,37 @@ function isValidScl(scl) {
   return scl === 4 || scl === 5 || scl === 6 || scl === 7;
 }
 
-function evaluatePixel(s) {
-  if (s.dataMask === 0 || !isValidScl(s.SCL)) {
+function median(values) {
+  values.sort(function(a, b) { return a - b; });
+  let middle = Math.floor(values.length / 2);
+  if (values.length % 2 === 1) {
+    return values[middle];
+  }
+  return (values[middle - 1] + values[middle]) / 2;
+}
+
+function evaluatePixel(samples) {
+  let validNdvi = [];
+
+  for (let i = 0; i < samples.length; i++) {
+    let sample = samples[i];
+    if (sample.dataMask === 0 || !isValidScl(sample.SCL)) {
+      continue;
+    }
+
+    let denominator = sample.B08 + sample.B04;
+    if (denominator === 0) {
+      continue;
+    }
+
+    validNdvi.push((sample.B08 - sample.B04) / denominator);
+  }
+
+  if (validNdvi.length === 0) {
     return [NaN];
   }
 
-  let denominator = s.B08 + s.B04;
-  if (denominator === 0) {
-    return [NaN];
-  }
-
-  return [(s.B08 - s.B04) / denominator];
+  return [median(validNdvi)];
 }
 """
 
@@ -225,7 +249,18 @@ class Sentinel2NdviClient(RemoteSensorClient):
                 ),
             )
             if request.cache and cache_path.exists():
-                cached_count += 1
+                if self.cached_raster_matches_tile(cache_path, tile, request):
+                    cached_count += 1
+                else:
+                    self.request_raster(
+                        token,
+                        request,
+                        tile,
+                        period_start,
+                        period_end,
+                        cache_path,
+                    )
+                    requested_count += 1
             else:
                 self.request_raster(
                     token,
@@ -239,6 +274,45 @@ class Sentinel2NdviClient(RemoteSensorClient):
             tile_rasters.append((tile, cache_path))
 
         return tile_rasters, cached_count, requested_count
+
+    def cached_raster_matches_tile(
+        self,
+        cache_path: Path,
+        tile: RasterTile,
+        request: DownloadRequest,
+    ) -> bool:
+        # Older cache names could point to rasters for a different AOI tile.
+        try:
+            with rasterio.open(cache_path) as dataset:
+                raster_bounds = (
+                    dataset.bounds.left,
+                    dataset.bounds.bottom,
+                    dataset.bounds.right,
+                    dataset.bounds.top,
+                )
+                expected_width, expected_height = self.output_size(
+                    tile.bounds,
+                    request.resolution,
+                )
+                expected_shape = (expected_width, expected_height)
+                raster_shape = (dataset.width, dataset.height)
+        except rasterio.errors.RasterioError:
+            return False
+
+        return (
+            self.bounds_are_close(raster_bounds, tile.bounds)
+            and raster_shape == expected_shape
+        )
+
+    def bounds_are_close(
+        self,
+        actual_bounds: tuple[float, float, float, float],
+        expected_bounds: tuple[float, float, float, float],
+    ) -> bool:
+        return all(
+            math.isclose(actual, expected, abs_tol=1e-6)
+            for actual, expected in zip(actual_bounds, expected_bounds)
+        )
 
     def request_raster(
         self,
@@ -393,6 +467,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
                         [mapping(geometry)],
                         crop=True,
                         filled=False,
+                        all_touched=True,
                     )
                 except ValueError:
                     continue
@@ -501,8 +576,20 @@ class Sentinel2NdviClient(RemoteSensorClient):
         period_end: str,
         tile: RasterTile,
     ) -> str:
+        tile_signature = self.tile_cache_signature(tile, request.resolution)
         return (
             f"ndvi_sentinel2_{request.frequency}_{request.resolution}_"
             f"{period_start.replace('-', '')}_{period_end.replace('-', '')}_"
-            f"{tile.id}.tif"
+            f"{tile.id}_{tile_signature}.tif"
         )
+
+    def tile_cache_signature(self, tile: RasterTile, resolution: str) -> str:
+        width, height = self.output_size(tile.bounds, resolution)
+        cache_key = "|".join(
+            [
+                *(f"{coordinate:.8f}" for coordinate in tile.bounds),
+                str(width),
+                str(height),
+            ]
+        )
+        return sha1(cache_key.encode("utf-8")).hexdigest()[:12]

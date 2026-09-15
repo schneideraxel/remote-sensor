@@ -16,6 +16,7 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 AOI_DIR = PROJECT_ROOT / "aoi"
 OUTPUT_DIR = PROJECT_ROOT / "output"
+CACHE_DIR = Path("/Users/as4538/Cache/remote-sensor-cache")
 
 TIME_OUTPUT_COLUMNS = ["year", "week", "month", "day"]
 
@@ -82,9 +83,8 @@ class RemoteSensorClient(ABC):
         return output_dir / filename
 
     def build_cache_path(self, output_dir: Path, filename: str) -> Path:
-        cache_dir = output_dir / "cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        return cache_dir / filename
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        return CACHE_DIR / filename
 
     def build_output_path_for_period(
         self,
@@ -118,7 +118,7 @@ class RemoteSensorClient(ABC):
                 period_end,
             )
         return (
-            f"{self.filename_variable}_{self.filename_source}_"
+            f"{Path(request.aoi_filename).stem}_{self.filename_variable}_{self.filename_source}_"
             f"{request.frequency}_{time_label}.csv"
         )
 
@@ -172,11 +172,13 @@ def download(
 def get_client(source: str) -> RemoteSensorClient:
     # Register new data sources here.
     from remote_sensor.clients.chirps import ChirpsClient
+    from remote_sensor.clients.landsat_ndvi import LandsatNdviClient
     from remote_sensor.clients.modis_ndvi import ModisNdviClient
     from remote_sensor.clients.sentinel2_ndvi import Sentinel2NdviClient
 
     clients: dict[str, type[RemoteSensorClient]] = {
         "chirps": ChirpsClient,
+        "landsat_ndvi": LandsatNdviClient,
         "modis_ndvi": ModisNdviClient,
         "sentinel2_ndvi": Sentinel2NdviClient,
     }
