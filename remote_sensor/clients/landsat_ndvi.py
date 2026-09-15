@@ -15,7 +15,7 @@ import numpy as np
 import requests
 import rasterio
 from rasterio.mask import mask
-from rasterio.warp import transform_geom
+from rasterio.warp import transform, transform_geom
 from shapely import wkt
 from shapely.geometry import mapping
 from shapely.ops import unary_union
@@ -597,7 +597,7 @@ class LandsatNdviClient(RemoteSensorClient):
             )
         return rows
 
-    # --- Polygon-to-raster extraction ---
+    # --- Geometry-to-raster extraction ---
 
     def median_value(
         self,
@@ -623,6 +623,9 @@ class LandsatNdviClient(RemoteSensorClient):
         asset: LandsatSceneAssets,
         geometry,
     ) -> np.ndarray:
+        if self.is_point_geometry(geometry):
+            return self.scene_point_ndvi_values(asset, geometry)
+
         with rasterio.open(asset.red_path) as red_dataset:
             source_geometry = transform_geom(
                 "EPSG:4326",
@@ -668,6 +671,69 @@ class LandsatNdviClient(RemoteSensorClient):
         ndvi = np.ma.masked_invalid(ndvi)
         ndvi = np.ma.masked_outside(ndvi, LANDSAT_NDVI_VALID_MIN, LANDSAT_NDVI_VALID_MAX)
         return ndvi.compressed().astype("float32")
+
+    def scene_point_ndvi_values(
+        self,
+        asset: LandsatSceneAssets,
+        geometry,
+    ) -> np.ndarray:
+        points = self.point_geometries(geometry)
+        if not points:
+            return np.array([], dtype="float32")
+
+        with rasterio.open(asset.red_path) as red_dataset:
+            coordinates = self.transformed_point_coordinates(red_dataset, points)
+            red = self.sample_band(red_dataset, coordinates)
+
+        with rasterio.open(asset.nir_path) as nir_dataset:
+            nir = self.sample_band(nir_dataset, coordinates)
+
+        with rasterio.open(asset.qa_path) as qa_dataset:
+            qa = self.sample_band(qa_dataset, coordinates)
+
+        red_values = self.scale_reflectance(red)
+        nir_values = self.scale_reflectance(nir)
+        qa_values = np.ma.asarray(qa)
+        valid_mask = self.valid_qa_mask(qa_values)
+        denominator = np.ma.masked_where((nir_values + red_values) == 0, nir_values + red_values)
+        ndvi = (nir_values - red_values) / denominator
+        ndvi = np.ma.masked_where(~valid_mask, ndvi)
+        ndvi = np.ma.masked_invalid(ndvi)
+        ndvi = np.ma.masked_outside(ndvi, LANDSAT_NDVI_VALID_MIN, LANDSAT_NDVI_VALID_MAX)
+        return ndvi.compressed().astype("float32")
+
+    def sample_band(
+        self,
+        dataset: rasterio.io.DatasetReader,
+        coordinates: list[tuple[float, float]],
+    ) -> np.ma.MaskedArray:
+        values = [sample[0] for sample in dataset.sample(coordinates, masked=True)]
+        return np.ma.array(values)
+
+    def is_point_geometry(self, geometry) -> bool:
+        return geometry.geom_type in {"Point", "MultiPoint"}
+
+    def point_geometries(self, geometry) -> list[Any]:
+        if geometry.geom_type == "Point":
+            return [geometry]
+        return [point for point in geometry.geoms if not point.is_empty]
+
+    def transformed_point_coordinates(
+        self,
+        dataset: rasterio.io.DatasetReader,
+        points: list[Any],
+    ) -> list[tuple[float, float]]:
+        coordinates = [(point.x, point.y) for point in points]
+        if dataset.crs is None or str(dataset.crs).upper() in {"EPSG:4326", "OGC:CRS84"}:
+            return coordinates
+
+        xs, ys = transform(
+            "EPSG:4326",
+            dataset.crs,
+            [coordinate[0] for coordinate in coordinates],
+            [coordinate[1] for coordinate in coordinates],
+        )
+        return list(zip(xs, ys))
 
     def scale_reflectance(self, values: Any) -> np.ma.MaskedArray:
         data = np.ma.asarray(values).astype("float32")

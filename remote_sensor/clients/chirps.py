@@ -12,6 +12,7 @@ import requests
 import rasterio
 from rasterio.features import geometry_window
 from rasterio.windows import transform as window_transform
+from rasterio.warp import transform
 from shapely.errors import GEOSException
 from shapely import wkt
 from shapely.geometry import box
@@ -243,7 +244,7 @@ class ChirpsClient(RemoteSensorClient):
             for feature in aoi_features
         ]
 
-    # --- Polygon-to-raster extraction ---
+    # --- Geometry-to-raster extraction ---
 
     def dominant_pixel_value(
         self,
@@ -254,6 +255,9 @@ class ChirpsClient(RemoteSensorClient):
         geometry = self.valid_geometry(geometry_wkt)
         if geometry.is_empty:
             return None
+        if self.is_point_geometry(geometry):
+            return self.dominant_point_pixel_value(dataset, geometry)
+
         try:
             window = geometry_window(dataset, [geometry], pad_x=0, pad_y=0)
         except ValueError:
@@ -286,6 +290,63 @@ class ChirpsClient(RemoteSensorClient):
                     selected_value = value
 
         return selected_value
+
+    def dominant_point_pixel_value(
+        self,
+        dataset: rasterio.io.DatasetReader,
+        geometry,
+    ) -> float | None:
+        pixel_counts: dict[tuple[int, int], int] = {}
+        pixel_values: dict[tuple[int, int], float] = {}
+        for x, y in self.point_coordinates(dataset, geometry):
+            row_index, column_index = dataset.index(x, y)
+            if not (
+                0 <= row_index < dataset.height
+                and 0 <= column_index < dataset.width
+            ):
+                continue
+
+            value = next(dataset.sample([(x, y)], masked=True))[0]
+            if np.ma.is_masked(value) or not np.isfinite(value):
+                continue
+
+            value = float(value)
+            if self.is_nodata_value(dataset, value):
+                continue
+
+            pixel = (row_index, column_index)
+            pixel_counts[pixel] = pixel_counts.get(pixel, 0) + 1
+            pixel_values[pixel] = value
+
+        if not pixel_counts:
+            return None
+
+        selected_pixel = max(
+            sorted(pixel_counts),
+            key=lambda pixel: pixel_counts[pixel],
+        )
+        return pixel_values[selected_pixel]
+
+    def is_point_geometry(self, geometry) -> bool:
+        return geometry.geom_type in {"Point", "MultiPoint"}
+
+    def point_coordinates(
+        self,
+        dataset: rasterio.io.DatasetReader,
+        geometry,
+    ) -> list[tuple[float, float]]:
+        points = [geometry] if geometry.geom_type == "Point" else list(geometry.geoms)
+        coordinates = [(point.x, point.y) for point in points if not point.is_empty]
+        if dataset.crs is None or str(dataset.crs).upper() in {"EPSG:4326", "OGC:CRS84"}:
+            return coordinates
+
+        xs, ys = transform(
+            "EPSG:4326",
+            dataset.crs,
+            [coordinate[0] for coordinate in coordinates],
+            [coordinate[1] for coordinate in coordinates],
+        )
+        return list(zip(xs, ys))
 
     def valid_geometry(self, geometry_wkt: str):
         geometry = wkt.loads(geometry_wkt)

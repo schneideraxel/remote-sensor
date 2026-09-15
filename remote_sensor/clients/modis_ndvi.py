@@ -12,7 +12,7 @@ import numpy as np
 import requests
 import rasterio
 from rasterio.mask import mask
-from rasterio.warp import transform_geom
+from rasterio.warp import transform, transform_geom
 from shapely import wkt
 from shapely.geometry import mapping
 from shapely.ops import unary_union
@@ -249,7 +249,7 @@ class ModisNdviClient(RemoteSensorClient):
             )
         return rows
 
-    # --- Polygon-to-raster extraction ---
+    # --- Geometry-to-raster extraction ---
 
     def median_value(
         self,
@@ -259,6 +259,8 @@ class ModisNdviClient(RemoteSensorClient):
         geometry = make_valid(wkt.loads(geometry_wkt))
         if geometry.is_empty:
             return None
+        if self.is_point_geometry(geometry):
+            return self.median_point_value(granule_paths, geometry)
 
         values = []
         for granule_path in granule_paths:
@@ -286,6 +288,57 @@ class ModisNdviClient(RemoteSensorClient):
         if not values:
             return None
         return float(np.median(np.concatenate(values)))
+
+    def median_point_value(
+        self,
+        granule_paths: list[Path],
+        geometry,
+    ) -> float | None:
+        values = []
+        points = self.point_geometries(geometry)
+        if not points:
+            return None
+
+        for granule_path in granule_paths:
+            with rasterio.open(self.readable_ndvi_raster(granule_path)) as dataset:
+                coordinates = self.transformed_point_coordinates(dataset, points)
+                raw_values = [
+                    sample[0]
+                    for sample in dataset.sample(coordinates, masked=True)
+                ]
+
+            valid_values = self.valid_ndvi_values(np.ma.array(raw_values))
+            if valid_values.size:
+                values.append(valid_values)
+
+        if not values:
+            return None
+        return float(np.median(np.concatenate(values)))
+
+    def is_point_geometry(self, geometry) -> bool:
+        return geometry.geom_type in {"Point", "MultiPoint"}
+
+    def point_geometries(self, geometry) -> list[Any]:
+        if geometry.geom_type == "Point":
+            return [geometry]
+        return [point for point in geometry.geoms if not point.is_empty]
+
+    def transformed_point_coordinates(
+        self,
+        dataset: rasterio.io.DatasetReader,
+        points: list[Any],
+    ) -> list[tuple[float, float]]:
+        coordinates = [(point.x, point.y) for point in points]
+        if dataset.crs is None or str(dataset.crs).upper() in {"EPSG:4326", "OGC:CRS84"}:
+            return coordinates
+
+        xs, ys = transform(
+            "EPSG:4326",
+            dataset.crs,
+            [coordinate[0] for coordinate in coordinates],
+            [coordinate[1] for coordinate in coordinates],
+        )
+        return list(zip(xs, ys))
 
     def valid_ndvi_values(self, values) -> np.ndarray:
         data = np.ma.asarray(values)

@@ -444,7 +444,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
             )
         return rows
 
-    # --- Polygon-to-raster extraction ---
+    # --- Geometry-to-raster extraction ---
 
     def median_value(
         self,
@@ -455,6 +455,8 @@ class Sentinel2NdviClient(RemoteSensorClient):
         geometry = make_valid(wkt.loads(geometry_wkt))
         if geometry.is_empty:
             return None
+        if self.is_point_geometry(geometry):
+            return self.median_point_value(tile_rasters, geometry)
 
         feature_values = []
         for tile, raster_path in tile_rasters:
@@ -485,6 +487,40 @@ class Sentinel2NdviClient(RemoteSensorClient):
         if valid_values.size == 0:
             return None
         return float(np.median(valid_values))
+
+    def median_point_value(
+        self,
+        tile_rasters: list[tuple[RasterTile, Path]],
+        geometry,
+    ) -> float | None:
+        values = []
+        for tile, raster_path in tile_rasters:
+            coordinates = [
+                (point.x, point.y)
+                for point in self.point_geometries(geometry)
+                if tile.geometry.covers(point)
+            ]
+            if not coordinates:
+                continue
+
+            with rasterio.open(raster_path) as dataset:
+                for sample in dataset.sample(coordinates, masked=True):
+                    value = sample[0]
+                    if np.ma.is_masked(value) or not np.isfinite(value):
+                        continue
+                    values.append(float(value))
+
+        if not values:
+            return None
+        return float(np.median(np.array(values, dtype="float32")))
+
+    def is_point_geometry(self, geometry) -> bool:
+        return geometry.geom_type in {"Point", "MultiPoint"}
+
+    def point_geometries(self, geometry) -> list[Any]:
+        if geometry.geom_type == "Point":
+            return [geometry]
+        return [point for point in geometry.geoms if not point.is_empty]
 
     # --- Spatial tiling ---
 
