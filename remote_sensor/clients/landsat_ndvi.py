@@ -374,14 +374,22 @@ class LandsatNdviClient(RemoteSensorClient):
         downloads_by_scene = self.download_options_by_scene(session, scenes_needing_download)
         for scene in scenes_needing_download:
             cache_path = self.bundle_cache_path(output_dir, scene)
-            if not request.cache or not cache_path.exists():
+            if not request.cache or not self.bundle_is_usable(cache_path):
                 download_url = downloads_by_scene.get(scene.entity_id)
                 if download_url is None:
                     continue
-                self.download_bundle(session, download_url, cache_path)
+                try:
+                    self.download_bundle(session, download_url, cache_path)
+                except (OSError, RuntimeError, requests.RequestException) as error:
+                    print(f"Landsat warning: skipped {scene.display_id}: {error}")
+                    continue
                 requested_count += 1
 
-            scene_assets = self.extract_scene_assets(scene, output_dir, cache_path)
+            try:
+                scene_assets = self.extract_scene_assets(scene, output_dir, cache_path)
+            except (OSError, RuntimeError, tarfile.TarError) as error:
+                print(f"Landsat warning: skipped {scene.display_id}: {error}")
+                continue
             if scene_assets is not None:
                 assets.append(scene_assets)
 
@@ -495,6 +503,8 @@ class LandsatNdviClient(RemoteSensorClient):
                 if chunk:
                     file.write(chunk)
         temporary_path.replace(cache_path)
+        if not self.bundle_is_usable(cache_path):
+            raise RuntimeError(f"Landsat bundle is not a readable tar archive: {cache_path}")
 
     def cached_scene_assets(
         self,
@@ -502,7 +512,7 @@ class LandsatNdviClient(RemoteSensorClient):
         output_dir: Path,
     ) -> LandsatSceneAssets | None:
         paths = self.required_band_paths(scene, output_dir)
-        if all(path.exists() for path in paths.values()):
+        if all(self.raster_is_readable(path) for path in paths.values()):
             return LandsatSceneAssets(
                 scene=scene,
                 red_path=paths["red"],
@@ -518,7 +528,7 @@ class LandsatNdviClient(RemoteSensorClient):
         bundle_path: Path,
     ) -> LandsatSceneAssets | None:
         paths = self.required_band_paths(scene, output_dir)
-        if all(path.exists() for path in paths.values()):
+        if all(self.raster_is_readable(path) for path in paths.values()):
             return LandsatSceneAssets(
                 scene=scene,
                 red_path=paths["red"],
@@ -536,7 +546,7 @@ class LandsatNdviClient(RemoteSensorClient):
 
             for band_role, member in members_by_band.items():
                 target_path = paths[band_role]
-                if target_path.exists():
+                if self.raster_is_readable(target_path):
                     continue
                 source = archive.extractfile(member)
                 if source is None:
@@ -545,7 +555,7 @@ class LandsatNdviClient(RemoteSensorClient):
                 with target_path.open("wb") as target:
                     target.write(source.read())
 
-        if all(path.exists() for path in paths.values()):
+        if all(self.raster_is_readable(path) for path in paths.values()):
             return LandsatSceneAssets(
                 scene=scene,
                 red_path=paths["red"],
@@ -553,6 +563,28 @@ class LandsatNdviClient(RemoteSensorClient):
                 qa_path=paths["qa"],
             )
         return None
+
+    def bundle_is_usable(self, bundle_path: Path) -> bool:
+        return (
+            bundle_path.exists()
+            and bundle_path.stat().st_size > 0
+            and tarfile.is_tarfile(bundle_path)
+        )
+
+    def raster_is_readable(self, raster_path: Path) -> bool:
+        if not raster_path.exists() or raster_path.stat().st_size == 0:
+            return False
+
+        try:
+            with rasterio.open(raster_path) as dataset:
+                return (
+                    dataset.width > 0
+                    and dataset.height > 0
+                    and dataset.count >= 1
+                    and dataset.crs is not None
+                )
+        except (OSError, rasterio.errors.RasterioError):
+            return False
 
     def required_members_by_band(
         self,
@@ -626,13 +658,13 @@ class LandsatNdviClient(RemoteSensorClient):
         if self.is_point_geometry(geometry):
             return self.scene_point_ndvi_values(asset, geometry)
 
-        with rasterio.open(asset.red_path) as red_dataset:
-            source_geometry = transform_geom(
-                "EPSG:4326",
-                red_dataset.crs,
-                mapping(geometry),
-            )
-            try:
+        try:
+            with rasterio.open(asset.red_path) as red_dataset:
+                source_geometry = transform_geom(
+                    "EPSG:4326",
+                    red_dataset.crs,
+                    mapping(geometry),
+                )
                 red, _ = mask(
                     red_dataset,
                     [source_geometry],
@@ -640,26 +672,26 @@ class LandsatNdviClient(RemoteSensorClient):
                     filled=False,
                     all_touched=True,
                 )
-            except ValueError:
-                return np.array([], dtype="float32")
 
-        with rasterio.open(asset.nir_path) as nir_dataset:
-            nir, _ = mask(
-                nir_dataset,
-                [source_geometry],
-                crop=True,
-                filled=False,
-                all_touched=True,
-            )
+            with rasterio.open(asset.nir_path) as nir_dataset:
+                nir, _ = mask(
+                    nir_dataset,
+                    [source_geometry],
+                    crop=True,
+                    filled=False,
+                    all_touched=True,
+                )
 
-        with rasterio.open(asset.qa_path) as qa_dataset:
-            qa, _ = mask(
-                qa_dataset,
-                [source_geometry],
-                crop=True,
-                filled=False,
-                all_touched=True,
-            )
+            with rasterio.open(asset.qa_path) as qa_dataset:
+                qa, _ = mask(
+                    qa_dataset,
+                    [source_geometry],
+                    crop=True,
+                    filled=False,
+                    all_touched=True,
+                )
+        except (OSError, ValueError, rasterio.errors.RasterioError):
+            return np.array([], dtype="float32")
 
         red_values = self.scale_reflectance(red[0])
         nir_values = self.scale_reflectance(nir[0])
@@ -681,15 +713,18 @@ class LandsatNdviClient(RemoteSensorClient):
         if not points:
             return np.array([], dtype="float32")
 
-        with rasterio.open(asset.red_path) as red_dataset:
-            coordinates = self.transformed_point_coordinates(red_dataset, points)
-            red = self.sample_band(red_dataset, coordinates)
+        try:
+            with rasterio.open(asset.red_path) as red_dataset:
+                coordinates = self.transformed_point_coordinates(red_dataset, points)
+                red = self.sample_band(red_dataset, coordinates)
 
-        with rasterio.open(asset.nir_path) as nir_dataset:
-            nir = self.sample_band(nir_dataset, coordinates)
+            with rasterio.open(asset.nir_path) as nir_dataset:
+                nir = self.sample_band(nir_dataset, coordinates)
 
-        with rasterio.open(asset.qa_path) as qa_dataset:
-            qa = self.sample_band(qa_dataset, coordinates)
+            with rasterio.open(asset.qa_path) as qa_dataset:
+                qa = self.sample_band(qa_dataset, coordinates)
+        except (OSError, rasterio.errors.RasterioError):
+            return np.array([], dtype="float32")
 
         red_values = self.scale_reflectance(red)
         nir_values = self.scale_reflectance(nir)

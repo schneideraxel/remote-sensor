@@ -4,6 +4,7 @@
 
 import gzip
 import shutil
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -34,6 +35,8 @@ from remote_sensor.downloader import (
 
 CHIRPS_BASE_URL = "https://data.chc.ucsb.edu/products/CHIRPS-2.0"
 REQUEST_TIMEOUT_SECONDS = 120
+MAX_DOWNLOAD_ATTEMPTS = 3
+INITIAL_BACKOFF_SECONDS = 2
 
 
 class ChirpsClient(RemoteSensorClient):
@@ -111,15 +114,17 @@ class ChirpsClient(RemoteSensorClient):
             self.cache_filename(request.frequency, period_start),
         )
 
-        if request.cache and cache_path.exists():
+        if request.cache and self.raster_is_readable(cache_path):
             return cache_path, None
 
         try:
-            self.download_raster(url, cache_path)
+            self.download_valid_raster(url, cache_path)
         except requests.HTTPError as error:
             return None, f"CHIRPS file unavailable: {url} ({error})"
         except requests.RequestException as error:
             return None, f"CHIRPS download failed: {url} ({error})"
+        except RuntimeError as error:
+            return None, str(error)
 
         return cache_path, None
 
@@ -135,7 +140,7 @@ class ChirpsClient(RemoteSensorClient):
             output_dir,
             self.cache_filename(request.frequency, period_start),
         )
-        if request.cache and cache_path.exists():
+        if request.cache and self.raster_is_readable(cache_path):
             return cache_path, None
 
         daily_paths = []
@@ -153,7 +158,14 @@ class ChirpsClient(RemoteSensorClient):
         if not daily_paths:
             return None, "; ".join(missing_messages)
 
-        self.sum_rasters(daily_paths, cache_path)
+        try:
+            self.sum_rasters(daily_paths, cache_path)
+        except (OSError, ValueError, rasterio.errors.RasterioError) as error:
+            return None, f"Could not build weekly CHIRPS raster: {error}"
+
+        if not self.raster_is_readable(cache_path):
+            return None, "Built weekly CHIRPS raster is not readable."
+
         if missing_messages:
             return cache_path, f"Partial weekly sum; {'; '.join(missing_messages)}"
 
@@ -171,17 +183,30 @@ class ChirpsClient(RemoteSensorClient):
             self.cache_filename("daily", period_start),
         )
 
-        if request.cache and cache_path.exists():
+        if request.cache and self.raster_is_readable(cache_path):
             return cache_path, None
 
         try:
-            self.download_raster(url, cache_path)
+            self.download_valid_raster(url, cache_path)
         except requests.HTTPError as error:
             return None, f"CHIRPS file unavailable: {url} ({error})"
         except requests.RequestException as error:
             return None, f"CHIRPS download failed: {url} ({error})"
+        except RuntimeError as error:
+            return None, str(error)
 
         return cache_path, None
+
+    def download_valid_raster(self, url: str, cache_path: Path) -> None:
+        for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
+            self.download_raster(url, cache_path)
+            if self.raster_is_readable(cache_path):
+                return
+
+            if attempt < MAX_DOWNLOAD_ATTEMPTS:
+                time.sleep(INITIAL_BACKOFF_SECONDS**attempt)
+
+        raise RuntimeError(f"Downloaded CHIRPS file is not a readable raster: {url}")
 
     def download_raster(self, url: str, cache_path: Path) -> None:
         response = requests.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
@@ -197,6 +222,21 @@ class ChirpsClient(RemoteSensorClient):
         else:
             cache_path.write_bytes(response.content)
 
+    def raster_is_readable(self, raster_path: Path) -> bool:
+        if not raster_path.exists() or raster_path.stat().st_size == 0:
+            return False
+
+        try:
+            with rasterio.open(raster_path) as dataset:
+                return (
+                    dataset.width > 0
+                    and dataset.height > 0
+                    and dataset.count >= 1
+                    and dataset.crs is not None
+                )
+        except (OSError, rasterio.errors.RasterioError):
+            return False
+
     # --- CSV row extraction ---
 
     def rows_from_raster(
@@ -208,21 +248,24 @@ class ChirpsClient(RemoteSensorClient):
     ) -> list[dict]:
         rows = []
         source_item_id = self.source_item_id(request.frequency, period_start)
-        with rasterio.open(raster_path) as dataset:
-            for feature in aoi_features:
-                value = self.dominant_pixel_value(dataset, feature.geometry_wkt)
-                rows.append(
-                    standard_output_row(
-                        request,
-                        unit_id=feature.unit_id,
-                        period_start=period_start,
-                        variable=self.variable,
-                        unit=self.unit,
-                        resolution=self.source_resolution(request),
-                        source_item_id=source_item_id,
-                        value=value,
+        try:
+            with rasterio.open(raster_path) as dataset:
+                for feature in aoi_features:
+                    value = self.dominant_pixel_value(dataset, feature.geometry_wkt)
+                    rows.append(
+                        standard_output_row(
+                            request,
+                            unit_id=feature.unit_id,
+                            period_start=period_start,
+                            variable=self.variable,
+                            unit=self.unit,
+                            resolution=self.source_resolution(request),
+                            source_item_id=source_item_id,
+                            value=value,
+                        )
                     )
-                )
+        except (OSError, rasterio.errors.RasterioError):
+            return self.missing_rows(request, aoi_features, period_start)
         return rows
 
     def missing_rows(

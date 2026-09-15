@@ -153,7 +153,12 @@ class Sentinel2NdviClient(RemoteSensorClient):
         tiles = self.raster_tiles(aoi_features, request.resolution)
         print(f"Sentinel Hub raster tiles: {len(tiles)}")
         for index, (period_start, period_end) in enumerate(periods, start=1):
-            tile_rasters, cached_count, requested_count = self.cached_or_request_rasters(
+            (
+                tile_rasters,
+                cached_count,
+                requested_count,
+                skipped_count,
+            ) = self.cached_or_request_rasters(
                 request,
                 output_dir,
                 token,
@@ -169,10 +174,10 @@ class Sentinel2NdviClient(RemoteSensorClient):
             )
             all_rows.extend(rows)
             period_label = period_label_for_frequency(request.frequency, period_start)
-            print(
-                f"[{index}/{len(periods)}] {period_label}: ok "
-                f"(cached={cached_count}, requested={requested_count})"
-            )
+            cache_status = f"cached={cached_count}, requested={requested_count}"
+            if skipped_count:
+                cache_status += f", skipped={skipped_count}"
+            print(f"[{index}/{len(periods)}] {period_label}: ok ({cache_status})")
 
         write_standard_output_csv(output_path, all_rows)
         print(f"Done. Wrote {len(all_rows)} row(s): {output_path}")
@@ -233,11 +238,12 @@ class Sentinel2NdviClient(RemoteSensorClient):
         tiles: list[RasterTile],
         period_start: str,
         period_end: str,
-    ) -> tuple[list[tuple[RasterTile, Path]], int, int]:
+    ) -> tuple[list[tuple[RasterTile, Path]], int, int, int]:
         # Each period may use several cached rasters, one per spatial tile.
         tile_rasters = []
         cached_count = 0
         requested_count = 0
+        skipped_count = 0
         for tile in tiles:
             cache_path = self.build_cache_path(
                 output_dir,
@@ -248,20 +254,16 @@ class Sentinel2NdviClient(RemoteSensorClient):
                     tile,
                 ),
             )
-            if request.cache and cache_path.exists():
-                if self.cached_raster_matches_tile(cache_path, tile, request):
-                    cached_count += 1
-                else:
-                    self.request_raster(
-                        token,
-                        request,
-                        tile,
-                        period_start,
-                        period_end,
-                        cache_path,
-                    )
-                    requested_count += 1
-            else:
+            if request.cache and cache_path.exists() and self.cached_raster_matches_tile(
+                cache_path,
+                tile,
+                request,
+            ):
+                cached_count += 1
+                tile_rasters.append((tile, cache_path))
+                continue
+
+            try:
                 self.request_raster(
                     token,
                     request,
@@ -270,10 +272,17 @@ class Sentinel2NdviClient(RemoteSensorClient):
                     period_end,
                     cache_path,
                 )
-                requested_count += 1
+            except RuntimeError as error:
+                skipped_count += 1
+                print(
+                    f"Sentinel Hub warning: skipped {period_start} {tile.id}: {error}"
+                )
+                continue
+
+            requested_count += 1
             tile_rasters.append((tile, cache_path))
 
-        return tile_rasters, cached_count, requested_count
+        return tile_rasters, cached_count, requested_count, skipped_count
 
     def cached_raster_matches_tile(
         self,
@@ -282,8 +291,19 @@ class Sentinel2NdviClient(RemoteSensorClient):
         request: DownloadRequest,
     ) -> bool:
         # Older cache names could point to rasters for a different AOI tile.
+        if not cache_path.exists() or cache_path.stat().st_size == 0:
+            return False
+
         try:
             with rasterio.open(cache_path) as dataset:
+                if (
+                    dataset.width <= 0
+                    or dataset.height <= 0
+                    or dataset.count < 1
+                    or dataset.crs is None
+                ):
+                    return False
+
                 raster_bounds = (
                     dataset.bounds.left,
                     dataset.bounds.bottom,
@@ -296,7 +316,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
                 )
                 expected_shape = (expected_width, expected_height)
                 raster_shape = (dataset.width, dataset.height)
-        except rasterio.errors.RasterioError:
+        except (OSError, rasterio.errors.RasterioError):
             return False
 
         return (
@@ -325,6 +345,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
     ) -> None:
         payload = self.process_payload(request, tile, period_start, period_end)
         current_token = token
+        temporary_path = cache_path.with_suffix(cache_path.suffix + ".part")
         for attempt in range(1, MAX_RETRIES + 1):
             try:
                 response = requests.post(
@@ -339,8 +360,17 @@ class Sentinel2NdviClient(RemoteSensorClient):
                 )
 
                 if response.status_code == 200:
-                    cache_path.write_bytes(response.content)
-                    return
+                    temporary_path.write_bytes(response.content)
+                    if self.cached_raster_matches_tile(temporary_path, tile, request):
+                        temporary_path.replace(cache_path)
+                        return
+                    temporary_path.unlink(missing_ok=True)
+                    if attempt == MAX_RETRIES:
+                        raise RuntimeError(
+                            "downloaded raster was empty, corrupt, or had unexpected bounds"
+                        )
+                    time.sleep(INITIAL_BACKOFF_SECONDS**attempt)
+                    continue
             except requests.RequestException as error:
                 if attempt == MAX_RETRIES:
                     raise RuntimeError(
@@ -462,8 +492,8 @@ class Sentinel2NdviClient(RemoteSensorClient):
         for tile, raster_path in tile_rasters:
             if not geometry.intersects(tile.geometry):
                 continue
-            with rasterio.open(raster_path) as dataset:
-                try:
+            try:
+                with rasterio.open(raster_path) as dataset:
                     values, _ = mask(
                         dataset,
                         [mapping(geometry)],
@@ -471,8 +501,8 @@ class Sentinel2NdviClient(RemoteSensorClient):
                         filled=False,
                         all_touched=True,
                     )
-                except ValueError:
-                    continue
+            except (OSError, ValueError, rasterio.errors.RasterioError):
+                continue
 
             data = np.ma.asarray(values[0])
             tile_values = data.compressed()
@@ -503,12 +533,17 @@ class Sentinel2NdviClient(RemoteSensorClient):
             if not coordinates:
                 continue
 
-            with rasterio.open(raster_path) as dataset:
-                for sample in dataset.sample(coordinates, masked=True):
-                    value = sample[0]
-                    if np.ma.is_masked(value) or not np.isfinite(value):
-                        continue
-                    values.append(float(value))
+            try:
+                with rasterio.open(raster_path) as dataset:
+                    samples = list(dataset.sample(coordinates, masked=True))
+            except (OSError, rasterio.errors.RasterioError):
+                continue
+
+            for sample in samples:
+                value = sample[0]
+                if np.ma.is_masked(value) or not np.isfinite(value):
+                    continue
+                values.append(float(value))
 
         if not values:
             return None

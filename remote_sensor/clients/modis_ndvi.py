@@ -189,12 +189,21 @@ class ModisNdviClient(RemoteSensorClient):
         cached_count = 0
         requested_count = 0
         for granule in granules:
-            url = self.download_url(granule)
+            try:
+                url = self.download_url(granule)
+            except RuntimeError as error:
+                print(f"MODIS warning: skipped granule without download URL: {error}")
+                continue
+
             cache_path = self.build_cache_path(output_dir, self.cache_filename(granule))
-            if request.cache and cache_path.exists():
+            if request.cache and self.cached_granule_is_usable(cache_path):
                 cached_count += 1
             else:
-                self.download_granule(session, url, cache_path)
+                try:
+                    self.download_granule(session, url, cache_path)
+                except (OSError, RuntimeError, requests.RequestException) as error:
+                    print(f"MODIS warning: skipped {self.granule_id(granule)}: {error}")
+                    continue
                 requested_count += 1
             paths.append(cache_path)
         return paths, cached_count, requested_count
@@ -217,9 +226,25 @@ class ModisNdviClient(RemoteSensorClient):
                 "MODIS download returned an HTML page instead of an HDF file. "
                 "Set EARTHDATA_TOKEN in .env or in your shell environment."
             )
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_bytes(response.content)
         if cache_path.stat().st_size == 0:
             raise RuntimeError(f"Downloaded empty MODIS granule: {url}")
+
+    def cached_granule_is_usable(self, granule_path: Path) -> bool:
+        if not granule_path.exists() or granule_path.stat().st_size == 0:
+            return False
+
+        try:
+            head = granule_path.read_bytes()[:256].lstrip().lower()
+        except OSError:
+            return False
+
+        return not (
+            head.startswith(b"<!")
+            or head.startswith(b"<html")
+            or head.startswith(b"{")
+        )
 
     # --- CSV row extraction ---
 
@@ -264,8 +289,8 @@ class ModisNdviClient(RemoteSensorClient):
 
         values = []
         for granule_path in granule_paths:
-            with rasterio.open(self.readable_ndvi_raster(granule_path)) as dataset:
-                try:
+            try:
+                with rasterio.open(self.readable_ndvi_raster(granule_path)) as dataset:
                     source_geometry = transform_geom(
                         "EPSG:4326",
                         dataset.crs,
@@ -278,8 +303,8 @@ class ModisNdviClient(RemoteSensorClient):
                         filled=False,
                         all_touched=True,
                     )
-                except ValueError:
-                    continue
+            except (OSError, RuntimeError, ValueError, rasterio.errors.RasterioError):
+                continue
 
             valid_values = self.valid_ndvi_values(masked_values[0])
             if valid_values.size:
@@ -300,12 +325,15 @@ class ModisNdviClient(RemoteSensorClient):
             return None
 
         for granule_path in granule_paths:
-            with rasterio.open(self.readable_ndvi_raster(granule_path)) as dataset:
-                coordinates = self.transformed_point_coordinates(dataset, points)
-                raw_values = [
-                    sample[0]
-                    for sample in dataset.sample(coordinates, masked=True)
-                ]
+            try:
+                with rasterio.open(self.readable_ndvi_raster(granule_path)) as dataset:
+                    coordinates = self.transformed_point_coordinates(dataset, points)
+                    raw_values = [
+                        sample[0]
+                        for sample in dataset.sample(coordinates, masked=True)
+                    ]
+            except (OSError, RuntimeError, rasterio.errors.RasterioError):
+                continue
 
             valid_values = self.valid_ndvi_values(np.ma.array(raw_values))
             if valid_values.size:
@@ -354,7 +382,7 @@ class ModisNdviClient(RemoteSensorClient):
 
     def readable_ndvi_raster(self, granule_path: Path) -> Path:
         tiff_path = granule_path.with_suffix(".ndvi.tif")
-        if tiff_path.exists():
+        if self.raster_is_readable(tiff_path):
             return tiff_path
 
         gdal_translate = self.hdf4_gdal_translate()
@@ -370,6 +398,7 @@ class ModisNdviClient(RemoteSensorClient):
             subprocess.run(
                 [
                     str(gdal_translate),
+                    "-overwrite",
                     "-of",
                     "GTiff",
                     subdataset,
@@ -384,7 +413,24 @@ class ModisNdviClient(RemoteSensorClient):
                 f"Could not convert MODIS HDF4 NDVI subdataset: {granule_path}\n"
                 f"{error.stderr or error.stdout}"
             ) from error
+        if not self.raster_is_readable(tiff_path):
+            raise RuntimeError(f"Converted MODIS NDVI raster is not readable: {tiff_path}")
         return tiff_path
+
+    def raster_is_readable(self, raster_path: Path) -> bool:
+        if not raster_path.exists() or raster_path.stat().st_size == 0:
+            return False
+
+        try:
+            with rasterio.open(raster_path) as dataset:
+                return (
+                    dataset.width > 0
+                    and dataset.height > 0
+                    and dataset.count >= 1
+                    and dataset.crs is not None
+                )
+        except (OSError, rasterio.errors.RasterioError):
+            return False
 
     def hdf4_gdal_translate(self) -> Path | None:
         project_tool = Path(__file__).resolve().parents[2] / ".micromamba" / "hdf4" / "bin" / "gdal_translate"
