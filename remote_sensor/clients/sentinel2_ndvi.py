@@ -44,7 +44,34 @@ BEST_RESOLUTION_METERS = 10
 LOW_RESOLUTION_METERS = 60
 MAX_PROCESS_OUTPUT_PIXELS = 2500
 
-NDVI_EVALSCRIPT = """
+NDVI_LEAST_CLOUDY_EVALSCRIPT = """
+//VERSION=3
+function setup() {
+  return {
+    input: ["B04", "B08", "SCL", "dataMask"],
+    output: { bands: 1, sampleType: "FLOAT32" }
+  };
+}
+
+function isValidScl(scl) {
+  return scl === 4 || scl === 5 || scl === 6 || scl === 7;
+}
+
+function evaluatePixel(s) {
+  if (s.dataMask === 0 || !isValidScl(s.SCL)) {
+    return [NaN];
+  }
+
+  let denominator = s.B08 + s.B04;
+  if (denominator === 0) {
+    return [NaN];
+  }
+
+  return [(s.B08 - s.B04) / denominator];
+}
+"""
+
+NDVI_MEDIAN_EVALSCRIPT = """
 //VERSION=3
 function setup() {
   return {
@@ -158,6 +185,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
                 cached_count,
                 requested_count,
                 skipped_count,
+                requested_tile_rasters,
             ) = self.cached_or_request_rasters(
                 request,
                 output_dir,
@@ -172,11 +200,25 @@ class Sentinel2NdviClient(RemoteSensorClient):
                 period_start,
                 tile_rasters,
             )
+            rows, repaired_count, repair_skipped_count = self.repair_missing_rows(
+                request,
+                token,
+                aoi_features,
+                rows,
+                tile_rasters,
+                requested_tile_rasters,
+                period_start,
+                period_end,
+            )
             all_rows.extend(rows)
             period_label = period_label_for_frequency(request.frequency, period_start)
             cache_status = f"cached={cached_count}, requested={requested_count}"
             if skipped_count:
                 cache_status += f", skipped={skipped_count}"
+            if repaired_count:
+                cache_status += f", repaired={repaired_count}"
+            if repair_skipped_count:
+                cache_status += f", repair_skipped={repair_skipped_count}"
             print(f"[{index}/{len(periods)}] {period_label}: ok ({cache_status})")
 
         write_standard_output_csv(output_path, all_rows)
@@ -238,9 +280,16 @@ class Sentinel2NdviClient(RemoteSensorClient):
         tiles: list[RasterTile],
         period_start: str,
         period_end: str,
-    ) -> tuple[list[tuple[RasterTile, Path]], int, int, int]:
+    ) -> tuple[
+        list[tuple[RasterTile, Path]],
+        int,
+        int,
+        int,
+        list[tuple[RasterTile, Path]],
+    ]:
         # Each period may use several cached rasters, one per spatial tile.
         tile_rasters = []
+        requested_tile_rasters = []
         cached_count = 0
         requested_count = 0
         skipped_count = 0
@@ -271,6 +320,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
                     period_start,
                     period_end,
                     cache_path,
+                    NDVI_LEAST_CLOUDY_EVALSCRIPT,
                 )
             except RuntimeError as error:
                 skipped_count += 1
@@ -281,8 +331,15 @@ class Sentinel2NdviClient(RemoteSensorClient):
 
             requested_count += 1
             tile_rasters.append((tile, cache_path))
+            requested_tile_rasters.append((tile, cache_path))
 
-        return tile_rasters, cached_count, requested_count, skipped_count
+        return (
+            tile_rasters,
+            cached_count,
+            requested_count,
+            skipped_count,
+            requested_tile_rasters,
+        )
 
     def cached_raster_matches_tile(
         self,
@@ -342,8 +399,9 @@ class Sentinel2NdviClient(RemoteSensorClient):
         period_start: str,
         period_end: str,
         cache_path: Path,
+        evalscript: str,
     ) -> None:
-        payload = self.process_payload(request, tile, period_start, period_end)
+        payload = self.process_payload(request, tile, period_start, period_end, evalscript)
         current_token = token
         temporary_path = cache_path.with_suffix(cache_path.suffix + ".part")
         for attempt in range(1, MAX_RETRIES + 1):
@@ -411,6 +469,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
         tile: RasterTile,
         period_start: str,
         period_end: str,
+        evalscript: str,
     ) -> dict[str, Any]:
         # The evalscript returns a single-band NDVI GeoTIFF with invalid pixels as NaN.
         width, height = self.output_size(tile.bounds, request.resolution)
@@ -445,7 +504,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
                     }
                 ],
             },
-            "evalscript": NDVI_EVALSCRIPT,
+            "evalscript": evalscript,
         }
 
     # --- CSV row extraction ---
@@ -473,6 +532,100 @@ class Sentinel2NdviClient(RemoteSensorClient):
                 )
             )
         return rows
+
+    # --- Expensive median repair for only the cheap rasters that need it ---
+
+    def repair_missing_rows(
+        self,
+        request: DownloadRequest,
+        token: str,
+        aoi_features: list[AoiFeature],
+        rows: list[dict[str, Any]],
+        tile_rasters: list[tuple[RasterTile, Path]],
+        requested_tile_rasters: list[tuple[RasterTile, Path]],
+        period_start: str,
+        period_end: str,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        if not requested_tile_rasters:
+            return rows, 0, 0
+
+        missing_unit_ids = {
+            str(row["unit_id"])
+            for row in rows
+            if row.get("value") is None
+        }
+        if not missing_unit_ids:
+            return rows, 0, 0
+
+        missing_features = [
+            feature
+            for feature in aoi_features
+            if feature.unit_id in missing_unit_ids
+        ]
+        repair_tile_rasters = self.repair_tiles_for_features(
+            missing_features,
+            requested_tile_rasters,
+        )
+        if not repair_tile_rasters:
+            return rows, 0, 0
+
+        repaired_count = 0
+        skipped_count = 0
+        for tile, cache_path in repair_tile_rasters:
+            try:
+                self.request_raster(
+                    token,
+                    request,
+                    tile,
+                    period_start,
+                    period_end,
+                    cache_path,
+                    NDVI_MEDIAN_EVALSCRIPT,
+                )
+            except RuntimeError as error:
+                skipped_count += 1
+                print(
+                    f"Sentinel Hub warning: median repair skipped "
+                    f"{period_start} {tile.id}: {error}"
+                )
+                continue
+
+            repaired_count += 1
+
+        if repaired_count == 0:
+            return rows, repaired_count, skipped_count
+
+        repaired_rows = self.rows_from_rasters(
+            request,
+            aoi_features,
+            period_start,
+            tile_rasters,
+        )
+        return repaired_rows, repaired_count, skipped_count
+
+    def repair_tiles_for_features(
+        self,
+        aoi_features: list[AoiFeature],
+        tile_rasters: list[tuple[RasterTile, Path]],
+    ) -> list[tuple[RasterTile, Path]]:
+        repair_tile_rasters = []
+        for tile, raster_path in tile_rasters:
+            for feature in aoi_features:
+                geometry = make_valid(wkt.loads(feature.geometry_wkt))
+                if self.geometry_uses_tile(geometry, tile):
+                    repair_tile_rasters.append((tile, raster_path))
+                    break
+        return repair_tile_rasters
+
+    def geometry_uses_tile(self, geometry, tile: RasterTile) -> bool:
+        if geometry.is_empty:
+            return False
+        if self.is_point_geometry(geometry):
+            return any(
+                tile.geometry.covers(point)
+                for point in self.point_geometries(geometry)
+            )
+        return geometry.intersects(tile.geometry)
 
     # --- Geometry-to-raster extraction ---
 
