@@ -43,13 +43,18 @@ INITIAL_BACKOFF_SECONDS = 2
 BEST_RESOLUTION_METERS = 10
 LOW_RESOLUTION_METERS = 60
 MAX_PROCESS_OUTPUT_PIXELS = 2500
+NDVI_SCALE_FACTOR = 10_000
+NDVI_NODATA_VALUE = -32_768
 
 NDVI_LEAST_CLOUDY_EVALSCRIPT = """
 //VERSION=3
+const NDVI_SCALE = 10000;
+const NDVI_NODATA = -32768;
+
 function setup() {
   return {
     input: ["B04", "B08", "SCL", "dataMask"],
-    output: { bands: 1, sampleType: "FLOAT32" }
+    output: { bands: 1, sampleType: "INT16" }
   };
 }
 
@@ -59,26 +64,30 @@ function isValidScl(scl) {
 
 function evaluatePixel(s) {
   if (s.dataMask === 0 || !isValidScl(s.SCL)) {
-    return [NaN];
+    return [NDVI_NODATA];
   }
 
   let denominator = s.B08 + s.B04;
   if (denominator === 0) {
-    return [NaN];
+    return [NDVI_NODATA];
   }
 
-  return [(s.B08 - s.B04) / denominator];
+  let ndvi = (s.B08 - s.B04) / denominator;
+  return [Math.round(ndvi * NDVI_SCALE)];
 }
 """
 
 NDVI_MEDIAN_EVALSCRIPT = """
 //VERSION=3
+const NDVI_SCALE = 10000;
+const NDVI_NODATA = -32768;
+
 function setup() {
   return {
     input: [{
       bands: ["B04", "B08", "SCL", "dataMask"]
     }],
-    output: { bands: 1, sampleType: "FLOAT32" },
+    output: { bands: 1, sampleType: "INT16" },
     mosaicking: "ORBIT"
   };
 }
@@ -114,10 +123,10 @@ function evaluatePixel(samples) {
   }
 
   if (validNdvi.length === 0) {
-    return [NaN];
+    return [NDVI_NODATA];
   }
 
-  return [median(validNdvi)];
+  return [Math.round(median(validNdvi) * NDVI_SCALE)];
 }
 """
 
@@ -471,7 +480,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
         period_end: str,
         evalscript: str,
     ) -> dict[str, Any]:
-        # The evalscript returns a single-band NDVI GeoTIFF with invalid pixels as NaN.
+        # The evalscript returns one scaled NDVI band with a local no-data code.
         width, height = self.output_size(tile.bounds, request.resolution)
         return {
             "input": {
@@ -647,6 +656,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
                 continue
             try:
                 with rasterio.open(raster_path) as dataset:
+                    raster_dtype = dataset.dtypes[0]
                     values, _ = mask(
                         dataset,
                         [mapping(geometry)],
@@ -659,7 +669,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
 
             data = np.ma.asarray(values[0])
             tile_values = data.compressed()
-            tile_values = tile_values[np.isfinite(tile_values)]
+            tile_values = self.normalized_ndvi_values(tile_values, raster_dtype)
             if tile_values.size:
                 feature_values.append(tile_values)
 
@@ -688,19 +698,49 @@ class Sentinel2NdviClient(RemoteSensorClient):
 
             try:
                 with rasterio.open(raster_path) as dataset:
+                    raster_dtype = dataset.dtypes[0]
                     samples = list(dataset.sample(coordinates, masked=True))
+                    sample_values = []
+                    for sample in samples:
+                        value = sample[0]
+                        if np.ma.is_masked(value) or not np.isfinite(value):
+                            continue
+                        sample_values.append(float(value))
             except (OSError, rasterio.errors.RasterioError):
                 continue
 
-            for sample in samples:
-                value = sample[0]
-                if np.ma.is_masked(value) or not np.isfinite(value):
-                    continue
-                values.append(float(value))
+            valid_values = self.normalized_ndvi_values(
+                np.array(sample_values, dtype="float32"),
+                raster_dtype,
+            )
+            values.extend(valid_values.tolist())
 
         if not values:
             return None
         return float(np.median(np.array(values, dtype="float32")))
+
+    def normalized_ndvi_values(
+        self,
+        values: np.ndarray,
+        raster_dtype: str | None = None,
+    ) -> np.ndarray:
+        # Existing FLOAT32 cache is already NDVI; new INT16 cache stores NDVI * 10000.
+        values = np.asarray(values, dtype="float32")
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            return values
+
+        dtype_name = (raster_dtype or "").lower()
+        is_scaled_int_cache = (
+            dtype_name.startswith("int")
+            or dtype_name.startswith("uint")
+            or np.any(values == NDVI_NODATA_VALUE)
+            or np.nanmax(np.abs(values)) > 1.5
+        )
+        if is_scaled_int_cache:
+            values = values[values != NDVI_NODATA_VALUE] / NDVI_SCALE_FACTOR
+
+        return values[np.isfinite(values)]
 
     def is_point_geometry(self, geometry) -> bool:
         return geometry.geom_type in {"Point", "MultiPoint"}
