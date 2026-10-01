@@ -51,9 +51,9 @@ download(
 | `output_filename` | Optional CSV file name in `output/`. |
 | `aoi_layer` | Optional GeoPackage layer name. |
 
-Use WGS84 longitude/latitude (`EPSG:4326`). Input files are not automatically
+Use WGS84 longitude/latitude (`EPSG:4326`). Input files are not
 reprojected. Points, multipoints, polygons and multipolygons are supported.
-Use one feature per unit: repeated identifiers are not automatically grouped.
+Use one feature per unit: repeated identifiers are not grouped.
 
 ## Sources
 
@@ -66,8 +66,7 @@ Use one feature per unit: repeated identifiers are not automatically grouped.
 | `landsat_ndvi` | Landsat 4-9 Collection 2 Level-2 / USGS M2M | monthly, yearly | 30 m / 30 m |
 
 AWS also accepts `max_cloud_cover=100` (default), a scene cloud-cover threshold
-from 0 to 100. It currently searches only `sentinel-2-c1-l2a`, so archive gaps
-can produce missing values.
+from 0 to 100.
 
 ### Extraction
 
@@ -94,54 +93,15 @@ different sensors or compositing methods directly equivalent.
 | MODIS | `EARTHDATA_TOKEN` from NASA Earthdata, not a NASA developer API key |
 | Landsat | `USGS_USERNAME`, `USGS_M2M_TOKEN`; approved M2M access required |
 
-MODIS also accepts `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD` when no token
-is set. Its HDF4 conversion requires this local GDAL environment, created from
-the project folder with micromamba:
-
-```sh
-micromamba create -y -p .micromamba/hdf4 -c conda-forge gdal libgdal-hdf4
-```
-
-The downloader continues to run in your usual Python environment.
-
 ## Cache
 
-Cache files default to `output/cache/`. Override this in `.env` or your shell:
+Cache files (rasters) default to `output/cache/`. Override this in `.env` or your shell:
 
 ```dotenv
 REMOTE_SENSOR_CACHE_DIR=/path/to/cache
 ```
 
-Blank uses the default; relative paths start at the project root. Files are not
-moved automatically. All scripts using the same folder share its cache.
-
-CHIRPS rasters, MODIS granules and Landsat scenes can be reused across AOIs.
-Sentinel Hub caches period composites; AWS caches scene NDVI windows. These
-require matching tile footprints and resolutions, so changing the AOI can
-trigger new downloads. Metadata searches may still require internet access.
-
-New Sentinel Hub caches use scaled `INT16` NDVI with 0.0001 precision. Existing
-`FLOAT32` caches remain readable.
-
-## Output
-
-One CSV per request in `output/`, prefixed with the AOI file stem unless a
-custom name is supplied. Reusing a file name overwrites the CSV.
-
-Columns: `unit_id`, time columns, `frequency`, `source`, `source_item_id`,
-`variable`, `unit`, `resolution` and `value`. No geometry is included.
-Resolution records the actual value, not `best` or `low`.
-
-| Frequency | Time columns |
-| --- | --- |
-| Daily | `year`, `month`, `day` |
-| Weekly | `year`, `week` |
-| Monthly | `year`, `month` |
-| Yearly | `year` |
-
-Missing observations are blank, not zero. Log status `ok` means processing
-completed, not complete coverage. CHIRPS weekly totals may be partial when
-daily files are unavailable; check the log. The CSV has no quality-status column.
+Blank uses the default; relative paths start at the project root. 
 
 ## License
 
