@@ -1,8 +1,9 @@
 ### Shared downloader interface, request model, output schema, and client dispatch
 ### AS 🐚🫧🪼🪸
-### 05.04.2026 (Last update)
+### 01.10.2026 (Last update)
 
 import csv
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -16,7 +17,8 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 AOI_DIR = PROJECT_ROOT / "aoi"
 OUTPUT_DIR = PROJECT_ROOT / "output"
-CACHE_DIR = Path("/Users/as4538/Cache/remote-sensor-cache")
+DEFAULT_CACHE_DIR = OUTPUT_DIR / "cache"
+ENV_FILE_LOADED = False
 
 TIME_OUTPUT_COLUMNS = ["year", "week", "month", "day"]
 
@@ -30,6 +32,39 @@ STANDARD_OUTPUT_COLUMNS = [
     "resolution",
     "value",
 ]
+
+
+# --- Environment settings ---
+
+def load_project_env_file() -> None:
+    # Shared .env reader for settings needed before a source client is loaded.
+    global ENV_FILE_LOADED
+    if ENV_FILE_LOADED:
+        return
+    ENV_FILE_LOADED = True
+
+    env_path = PROJECT_ROOT / ".env"
+    if not env_path.exists():
+        return
+
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def cache_dir() -> Path:
+    load_project_env_file()
+    configured_path = os.environ.get("REMOTE_SENSOR_CACHE_DIR")
+    if not configured_path:
+        return DEFAULT_CACHE_DIR
+
+    path = Path(configured_path).expanduser()
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path
 
 
 # --- Request model and client base class ---
@@ -83,8 +118,9 @@ class RemoteSensorClient(ABC):
         return output_dir / filename
 
     def build_cache_path(self, output_dir: Path, filename: str) -> Path:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        return CACHE_DIR / filename
+        cache_root = cache_dir()
+        cache_root.mkdir(parents=True, exist_ok=True)
+        return cache_root / filename
 
     def build_output_path_for_period(
         self,
