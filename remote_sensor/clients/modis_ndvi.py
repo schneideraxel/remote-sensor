@@ -1,6 +1,6 @@
 ### MODIS NDVI client using NASA Earthdata MOD13Q1 granules
 ### AS 🐚🫧🪼🪸
-### 05.04.2026 (Last update)
+### 08.12.2026 (Last update)
 
 import os
 import subprocess
@@ -77,7 +77,15 @@ class ModisNdviClient(RemoteSensorClient):
         all_rows = []
         periods = iter_periods(request.years, request.frequency)
         for index, (period_start, period_end) in enumerate(periods, start=1):
-            granules = self.search_granules(session, aoi_features, period_start, period_end)
+            period_label = period_label_for_frequency(request.frequency, period_start)
+            try:
+                granules = self.search_granules(session, aoi_features, period_start, period_end)
+            except requests.exceptions.Timeout:
+                try:
+                    granules = self.search_granules(session, aoi_features, period_start, period_end)
+                except requests.exceptions.Timeout:
+                    print(f"MODIS warning: {period_label} CMR search timed out after two attempts")
+                    granules = []
             granules = self.overlapping_granules(granules, period_start, period_end)
             granule_paths, cached_count, requested_count = self.cached_or_download_granules(
                 request,
@@ -93,7 +101,6 @@ class ModisNdviClient(RemoteSensorClient):
                 granule_paths,
             )
             all_rows.extend(rows)
-            period_label = period_label_for_frequency(request.frequency, period_start)
             print(
                 f"[{index}/{len(periods)}] {period_label}: "
                 f"{len(granules)} granule(s) "
