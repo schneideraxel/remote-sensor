@@ -294,16 +294,14 @@ def years_label(years: tuple[int, ...]) -> str:
 
 def iter_periods(years: tuple[int, ...], frequency: str) -> list[tuple[str, str]]:
     # All clients iterate over the same standardized time periods.
-    start = parse_iso_date(year_start(years[0]))
-    end = parse_iso_date(year_end(years[-1]))
-
     if frequency == "daily":
         periods = []
-        current = start
-        while current <= end:
-            period = current.isoformat()
-            periods.append((period, period))
-            current += timedelta(days=1)
+        for year in years:
+            start = date(year, 1, 1)
+            end = date(year, 12, 31)
+            for offset in range((end - start).days + 1):
+                period = (start + timedelta(days=offset)).isoformat()
+                periods.append((period, period))
         return periods
 
     if frequency == "weekly":
@@ -318,11 +316,11 @@ def iter_periods(years: tuple[int, ...], frequency: str) -> list[tuple[str, str]
 
     if frequency == "monthly":
         periods = []
-        current = date(start.year, start.month, 1)
-        while current <= end:
-            period_end = end_of_month(current)
-            periods.append((current.isoformat(), period_end.isoformat()))
-            current = add_month(current)
+        for year in years:
+            for month in range(1, 13):
+                period_start = date(year, month, 1)
+                period_end = end_of_month(period_start)
+                periods.append((period_start.isoformat(), period_end.isoformat()))
         return periods
 
     if frequency == "yearly":
