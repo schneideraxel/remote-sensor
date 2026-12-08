@@ -1,11 +1,10 @@
 ### AOI file helpers for resolving user-provided region files
 ### AS 🐚🫧🪼🪸
-### 05.04.2026 (Last update)
+### 08.12.2026 (Last update)
 
 from pathlib import Path
 import csv
 import json
-import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -240,28 +239,9 @@ def load_gpkg_features(
 # --- Unit id normalization ---
 
 def normalize_unit_id(value: Any) -> str:
-    # Keep numeric identifiers stable when GIS/CSV readers convert them to floats.
-    if isinstance(value, int):
-        return str(value)
-
-    if isinstance(value, float) and is_near_integer(value):
-        return str(int(round(value)))
-
-    text = str(value).strip()
-    try:
-        parsed = float(text)
-    except ValueError:
-        return text
-    if is_near_integer(parsed):
-        return str(int(round(parsed)))
-
-    return text
-
-
-def is_near_integer(value: float) -> bool:
-    if not math.isfinite(value):
-        return False
-    return math.isclose(value, round(value), abs_tol=0.000001)
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
 
 
 # --- CSV WKT detection ---
