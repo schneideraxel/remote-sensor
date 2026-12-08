@@ -79,7 +79,7 @@ class ChirpsClient(RemoteSensorClient):
 
             if raster_path is None:
                 rows = self.missing_rows(request, aoi_features, period_start)
-                status = "missing"
+                status = f"missing ({message})" if message else "missing"
             else:
                 rows = self.rows_from_raster(
                     request,
@@ -87,7 +87,7 @@ class ChirpsClient(RemoteSensorClient):
                     period_start,
                     raster_path,
                 )
-                status = "partial" if message else "ok"
+                status = "ok"
 
             all_rows.extend(rows)
             period_label = period_label_for_frequency(request.frequency, period_start)
@@ -123,11 +123,13 @@ class ChirpsClient(RemoteSensorClient):
         except requests.HTTPError as error:
             if error.response is not None and error.response.status_code in {401, 403}:
                 raise
-            return None, f"CHIRPS file unavailable: {url} ({error})"
-        except requests.RequestException as error:
-            return None, f"CHIRPS download failed: {url} ({error})"
-        except RuntimeError as error:
-            return None, str(error)
+            if error.response is not None:
+                return None, f"CHIRPS file unavailable: HTTP {error.response.status_code}"
+            return None, "CHIRPS file unavailable"
+        except requests.RequestException:
+            return None, "CHIRPS download failed"
+        except RuntimeError:
+            return None, "downloaded CHIRPS raster is unreadable"
 
         return cache_path, None
 
@@ -145,24 +147,24 @@ class ChirpsClient(RemoteSensorClient):
         )
 
         daily_paths = []
-        missing_messages = []
+        missing_dates = []
         current = parse_iso_date(period_start)
         end = parse_iso_date(period_end)
         while current <= end:
-            daily_path, message = self.get_daily_raster(request, output_dir, current.isoformat())
+            daily_path, _ = self.get_daily_raster(request, output_dir, current.isoformat())
             if daily_path is None:
-                missing_messages.append(message or f"missing {current.isoformat()}")
+                missing_dates.append(current.isoformat())
             else:
                 daily_paths.append(daily_path)
             current += timedelta(days=1)
 
-        if missing_messages:
-            return None, "; ".join(missing_messages)
+        if missing_dates:
+            return None, f"daily rasters unavailable: {', '.join(missing_dates)}"
 
         try:
             self.sum_rasters(daily_paths, cache_path)
-        except (OSError, ValueError, rasterio.errors.RasterioError) as error:
-            return None, f"Could not build weekly CHIRPS raster: {error}"
+        except (OSError, ValueError, rasterio.errors.RasterioError):
+            return None, "could not build weekly CHIRPS raster"
 
         if not self.raster_is_readable(cache_path):
             return None, "Built weekly CHIRPS raster is not readable."
