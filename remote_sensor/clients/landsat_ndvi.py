@@ -373,8 +373,12 @@ class LandsatNdviClient(RemoteSensorClient):
         scenes_needing_download = []
 
         for scene in scenes:
-            cached_assets = self.cached_scene_assets(scene, output_dir)
-            if request.cache and cached_assets is not None:
+            cached_assets = self.cached_scene_assets(scene, output_dir) if request.cache else None
+            if request.cache and cached_assets is None:
+                cache_path = self.bundle_cache_path(output_dir, scene)
+                if self.bundle_is_usable(cache_path):
+                    cached_assets = self.extract_usable_scene_assets(scene, output_dir, cache_path)
+            if cached_assets is not None:
                 cached_count += 1
                 assets.append(cached_assets)
             else:
@@ -383,33 +387,37 @@ class LandsatNdviClient(RemoteSensorClient):
         downloads_by_scene = self.download_options_by_scene(session, scenes_needing_download)
         for scene in scenes_needing_download:
             cache_path = self.bundle_cache_path(output_dir, scene)
-            if not request.cache or not self.bundle_is_usable(cache_path):
-                download_url = downloads_by_scene.get(scene.entity_id)
-                if download_url is None:
-                    continue
-                try:
-                    retry_request(lambda: self.download_bundle(session, download_url, cache_path))
-                except requests.HTTPError as error:
-                    if not is_transient_request_error(error) and (
-                        error.response is None or error.response.status_code not in {404, 410}
-                    ):
-                        raise
-                    print(f"Landsat warning: skipped {scene.display_id}: {error}")
-                    continue
-                except (OSError, RuntimeError, requests.RequestException) as error:
-                    print(f"Landsat warning: skipped {scene.display_id}: {error}")
-                    continue
-                requested_count += 1
-
+            download_url = downloads_by_scene.get(scene.entity_id)
+            if download_url is None:
+                continue
             try:
-                scene_assets = self.extract_scene_assets(scene, output_dir, cache_path)
-            except (OSError, RuntimeError, tarfile.TarError) as error:
+                retry_request(lambda: self.download_bundle(session, download_url, cache_path))
+            except requests.HTTPError as error:
+                if not is_transient_request_error(error) and (
+                    error.response is None or error.response.status_code not in {404, 410}
+                ):
+                    raise
                 print(f"Landsat warning: skipped {scene.display_id}: {error}")
                 continue
+            except (OSError, RuntimeError, requests.RequestException) as error:
+                print(f"Landsat warning: skipped {scene.display_id}: {error}")
+                continue
+            requested_count += 1
+
+            scene_assets = self.extract_usable_scene_assets(scene, output_dir, cache_path)
             if scene_assets is not None:
                 assets.append(scene_assets)
 
         return assets, cached_count, requested_count
+
+    def extract_usable_scene_assets(
+        self, scene: LandsatScene, output_dir: Path, cache_path: Path
+    ) -> LandsatSceneAssets | None:
+        try:
+            return self.extract_scene_assets(scene, output_dir, cache_path)
+        except (OSError, RuntimeError, tarfile.TarError) as error:
+            print(f"Landsat warning: skipped {scene.display_id}: {error}")
+            return None
 
     def download_options_by_scene(
         self,
@@ -423,14 +431,15 @@ class LandsatNdviClient(RemoteSensorClient):
             if not entity_ids:
                 continue
 
-            products = self.m2m_request(
-                session,
-                "download-options",
-                {
-                    "datasetName": dataset_name,
-                    "entityIds": entity_ids,
-                },
-            )
+            try:
+                products = retry_request(lambda: self.m2m_request(
+                    session, "download-options", {"datasetName": dataset_name, "entityIds": entity_ids}
+                ))
+            except requests.RequestException as error:
+                if not is_transient_request_error(error):
+                    raise
+                print(f"Landsat warning: {dataset_name} download options failed after retry: {error}")
+                continue
             downloads = [
                 {
                     "entityId": product["entityId"],
@@ -443,25 +452,30 @@ class LandsatNdviClient(RemoteSensorClient):
                 continue
 
             label = f"remote-sensor-landsat-{dataset_name}-{int(time.time())}"
-            request_data = self.m2m_request(
-                session,
-                "download-request",
-                {
-                    "downloads": downloads,
-                    "label": label,
-                },
-            )
+            try:
+                request_data = self.m2m_request(
+                    session, "download-request", {"downloads": downloads, "label": label}
+                )
+            except requests.RequestException as error:
+                if not is_transient_request_error(error):
+                    raise
+                print(f"Landsat warning: {dataset_name} order response failed; checking {label}: {error}")
+                request_data = {}
             dataset_downloads_by_scene = self.available_downloads(request_data)
             expected_count = len(downloads)
             attempts = 0
             while len(dataset_downloads_by_scene) < expected_count:
-                retrieve_data = self.m2m_request(
-                    session,
-                    "download-retrieve",
-                    {
-                        "label": label,
-                    },
-                )
+                try:
+                    retrieve_data = retry_request(lambda: self.m2m_request(
+                        session, "download-retrieve", {"label": label}
+                    ))
+                except requests.RequestException as error:
+                    if not is_transient_request_error(error):
+                        raise
+                    print(f"Landsat warning: {dataset_name} order retrieval failed after retry: {error}")
+                    break
+                if retrieve_data is None:
+                    break
                 dataset_downloads_by_scene.update(self.available_downloads(retrieve_data))
                 if len(dataset_downloads_by_scene) >= expected_count:
                     break
