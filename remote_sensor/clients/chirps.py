@@ -1,6 +1,6 @@
 ### CHIRPS rainfall client for source-specific download behavior
 ### AS 🐚🫧🪼🪸
-### 05.04.2026 (Last update)
+### 08.12.2026 (Last update)
 
 import gzip
 import shutil
@@ -140,8 +140,6 @@ class ChirpsClient(RemoteSensorClient):
             output_dir,
             self.cache_filename(request.frequency, period_start),
         )
-        if request.cache and self.raster_is_readable(cache_path):
-            return cache_path, None
 
         daily_paths = []
         missing_messages = []
@@ -155,7 +153,7 @@ class ChirpsClient(RemoteSensorClient):
                 daily_paths.append(daily_path)
             current += timedelta(days=1)
 
-        if not daily_paths:
+        if missing_messages:
             return None, "; ".join(missing_messages)
 
         try:
@@ -165,9 +163,6 @@ class ChirpsClient(RemoteSensorClient):
 
         if not self.raster_is_readable(cache_path):
             return None, "Built weekly CHIRPS raster is not readable."
-
-        if missing_messages:
-            return cache_path, f"Partial weekly sum; {'; '.join(missing_messages)}"
 
         return cache_path, None
 
@@ -187,7 +182,10 @@ class ChirpsClient(RemoteSensorClient):
             return cache_path, None
 
         try:
-            self.download_valid_raster(url, cache_path)
+            try:
+                self.download_valid_raster(url, cache_path)
+            except requests.RequestException:
+                self.download_valid_raster(url, cache_path)
         except requests.HTTPError as error:
             return None, f"CHIRPS file unavailable: {url} ({error})"
         except requests.RequestException as error:
