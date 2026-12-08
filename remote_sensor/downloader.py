@@ -1,15 +1,38 @@
 ### Shared downloader interface, request model, output schema, and client dispatch
 ### AS 🐚🫧🪼🪸
-### 01.10.2026 (Last update)
+### 08.12.2026 (Last update)
 
 import csv
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+
+import requests
+
+
+def is_transient_request_error(error: requests.RequestException) -> bool:
+    if isinstance(error, requests.HTTPError):
+        return error.response is not None and error.response.status_code in {
+            408, 429, 500, 502, 503, 504,
+        }
+    return isinstance(error, (
+        requests.exceptions.Timeout,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+    ))
+
+
+def retry_request[T](operation: Callable[[], T]) -> T:
+    try:
+        return operation()
+    except requests.RequestException as error:
+        if not is_transient_request_error(error):
+            raise
+    return operation()
 
 
 # --- Project paths and output schema ---

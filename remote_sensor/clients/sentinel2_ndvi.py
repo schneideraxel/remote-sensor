@@ -1,6 +1,6 @@
 ### Sentinel-2 NDVI client using Sentinel Hub Process API rasters
 ### AS 🐚🫧🪼🪸
-### 05.04.2026 (Last update)
+### 08.12.2026 (Last update)
 
 import math
 import os
@@ -413,6 +413,7 @@ class Sentinel2NdviClient(RemoteSensorClient):
         payload = self.process_payload(request, tile, period_start, period_end, evalscript)
         current_token = token
         temporary_path = cache_path.with_suffix(cache_path.suffix + ".part")
+        retried_http_500 = False
         for attempt in range(1, MAX_RETRIES + 1):
             try:
                 response = requests.post(
@@ -448,12 +449,22 @@ class Sentinel2NdviClient(RemoteSensorClient):
                 continue
 
             if response.status_code == 401:
+                if attempt == MAX_RETRIES:
+                    response.raise_for_status()
                 current_token = self.get_token()
                 continue
 
             if response.status_code == 429:
                 time.sleep(INITIAL_BACKOFF_SECONDS**attempt)
                 continue
+
+            if response.status_code == 500 and not retried_http_500 and attempt < MAX_RETRIES:
+                retried_http_500 = True
+                time.sleep(INITIAL_BACKOFF_SECONDS**attempt)
+                continue
+
+            if response.status_code in {400, 403}:
+                response.raise_for_status()
 
             raise RuntimeError(self.error_message(response))
 

@@ -1,6 +1,6 @@
 ### Landsat NDVI client using official USGS M2M Collection 2 Level-2 bundles
 ### AS 🐚🫧🪼🪸
-### 05.04.2026 (Last update)
+### 08.12.2026 (Last update)
 
 import os
 import re
@@ -27,7 +27,9 @@ from remote_sensor.downloader import (
     RemoteSensorClient,
     iter_periods,
     parse_iso_date,
+    is_transient_request_error,
     period_label_for_frequency,
+    retry_request,
     standard_output_row,
     write_standard_output_csv,
 )
@@ -234,15 +236,22 @@ class LandsatNdviClient(RemoteSensorClient):
         aoi_features: list[AoiFeature],
     ) -> list[LandsatScene]:
         scenes = []
+        search_error = None
         for dataset_name in LANDSAT_DATASETS:
-            scenes.extend(
-                self.search_dataset_scenes(
-                    session,
-                    request,
-                    aoi_features,
-                    dataset_name,
+            try:
+                scenes.extend(retry_request(
+                    lambda: self.search_dataset_scenes(session, request, aoi_features, dataset_name)
+                ))
+            except requests.RequestException as error:
+                if not is_transient_request_error(error):
+                    raise
+                search_error = error
+                print(
+                    f"Landsat warning: {dataset_name} search failed after retry "
+                    f"for {request.years[0]} through {request.years[-1]}: {error}"
                 )
-            )
+        if not scenes and search_error is not None:
+            raise search_error
         return sorted(scenes, key=lambda scene: (scene.acquisition_date, scene.display_id))
 
     def search_dataset_scenes(
@@ -379,7 +388,14 @@ class LandsatNdviClient(RemoteSensorClient):
                 if download_url is None:
                     continue
                 try:
-                    self.download_bundle(session, download_url, cache_path)
+                    retry_request(lambda: self.download_bundle(session, download_url, cache_path))
+                except requests.HTTPError as error:
+                    if not is_transient_request_error(error) and (
+                        error.response is None or error.response.status_code not in {404, 410}
+                    ):
+                        raise
+                    print(f"Landsat warning: skipped {scene.display_id}: {error}")
+                    continue
                 except (OSError, RuntimeError, requests.RequestException) as error:
                     print(f"Landsat warning: skipped {scene.display_id}: {error}")
                     continue

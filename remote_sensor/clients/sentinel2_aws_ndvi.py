@@ -1,6 +1,6 @@
 ### Sentinel-2 NDVI client using Earth Search STAC and AWS-hosted COGs
 ### AS 🐚🫧🪼🪸
-### 05.04.2026 (Last update)
+### 08.12.2026 (Last update)
 
 import math
 import re
@@ -26,7 +26,9 @@ from remote_sensor.downloader import (
     DownloadRequest,
     RemoteSensorClient,
     iter_periods,
+    is_transient_request_error,
     period_label_for_frequency,
+    retry_request,
     standard_output_row,
     write_standard_output_csv,
 )
@@ -106,7 +108,16 @@ class Sentinel2AwsNdviClient(RemoteSensorClient):
         all_rows = []
         periods = iter_periods(request.years, request.frequency)
         for index, (period_start, period_end) in enumerate(periods, start=1):
-            scenes = self.search_scenes(session, request, aoi_features, period_start, period_end)
+            period_label = period_label_for_frequency(request.frequency, period_start)
+            try:
+                scenes = retry_request(
+                    lambda: self.search_scenes(session, request, aoi_features, period_start, period_end)
+                )
+            except requests.RequestException as error:
+                if not is_transient_request_error(error):
+                    raise
+                print(f"Earth Search warning: {period_label} catalogue search failed after retry: {error}")
+                scenes = []
             scene_windows, cached_count, requested_count, skipped_count = (
                 self.cached_or_create_scene_windows(
                     request,
@@ -123,7 +134,6 @@ class Sentinel2AwsNdviClient(RemoteSensorClient):
             )
             all_rows.extend(rows)
 
-            period_label = period_label_for_frequency(request.frequency, period_start)
             cache_status = (
                 f"{len(scenes)} scene(s), cached={cached_count}, "
                 f"requested={requested_count}"
@@ -350,6 +360,7 @@ class Sentinel2AwsNdviClient(RemoteSensorClient):
     def rasterio_http_env(self):
         return rasterio.Env(
             GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR",
+            GDAL_HTTP_MAX_RETRY=1,
             CPL_VSIL_CURL_ALLOWED_EXTENSIONS=".tif,.TIF,.tiff,.TIFF",
         )
 

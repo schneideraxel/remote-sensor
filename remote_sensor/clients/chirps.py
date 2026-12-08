@@ -26,6 +26,7 @@ from remote_sensor.downloader import (
     iter_periods,
     period_label_for_frequency,
     parse_iso_date,
+    retry_request,
     standard_output_row,
     write_standard_output_csv,
 )
@@ -118,8 +119,10 @@ class ChirpsClient(RemoteSensorClient):
             return cache_path, None
 
         try:
-            self.download_valid_raster(url, cache_path)
+            retry_request(lambda: self.download_valid_raster(url, cache_path))
         except requests.HTTPError as error:
+            if error.response is not None and error.response.status_code in {401, 403}:
+                raise
             return None, f"CHIRPS file unavailable: {url} ({error})"
         except requests.RequestException as error:
             return None, f"CHIRPS download failed: {url} ({error})"
@@ -182,11 +185,10 @@ class ChirpsClient(RemoteSensorClient):
             return cache_path, None
 
         try:
-            try:
-                self.download_valid_raster(url, cache_path)
-            except requests.RequestException:
-                self.download_valid_raster(url, cache_path)
+            retry_request(lambda: self.download_valid_raster(url, cache_path))
         except requests.HTTPError as error:
+            if error.response is not None and error.response.status_code in {401, 403}:
+                raise
             return None, f"CHIRPS file unavailable: {url} ({error})"
         except requests.RequestException as error:
             return None, f"CHIRPS download failed: {url} ({error})"

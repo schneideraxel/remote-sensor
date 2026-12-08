@@ -24,7 +24,9 @@ from remote_sensor.downloader import (
     RemoteSensorClient,
     iter_periods,
     parse_iso_date,
+    is_transient_request_error,
     period_label_for_frequency,
+    retry_request,
     standard_output_row,
     write_standard_output_csv,
 )
@@ -79,13 +81,14 @@ class ModisNdviClient(RemoteSensorClient):
         for index, (period_start, period_end) in enumerate(periods, start=1):
             period_label = period_label_for_frequency(request.frequency, period_start)
             try:
-                granules = self.search_granules(session, aoi_features, period_start, period_end)
-            except requests.exceptions.Timeout:
-                try:
-                    granules = self.search_granules(session, aoi_features, period_start, period_end)
-                except requests.exceptions.Timeout:
-                    print(f"MODIS warning: {period_label} CMR search timed out after two attempts")
-                    granules = []
+                granules = retry_request(
+                    lambda: self.search_granules(session, aoi_features, period_start, period_end)
+                )
+            except requests.RequestException as error:
+                if not is_transient_request_error(error):
+                    raise
+                print(f"MODIS warning: {period_label} CMR search failed after retry: {error}")
+                granules = []
             granules = self.overlapping_granules(granules, period_start, period_end)
             granule_paths, cached_count, requested_count = self.cached_or_download_granules(
                 request,
@@ -207,7 +210,14 @@ class ModisNdviClient(RemoteSensorClient):
                 cached_count += 1
             else:
                 try:
-                    self.download_granule(session, url, cache_path)
+                    retry_request(lambda: self.download_granule(session, url, cache_path))
+                except requests.HTTPError as error:
+                    if not is_transient_request_error(error) and (
+                        error.response is None or error.response.status_code not in {404, 410}
+                    ):
+                        raise
+                    print(f"MODIS warning: skipped {self.granule_id(granule)}: {error}")
+                    continue
                 except (OSError, RuntimeError, requests.RequestException) as error:
                     print(f"MODIS warning: skipped {self.granule_id(granule)}: {error}")
                     continue
